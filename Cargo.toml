@@ -1,0 +1,42 @@
+[package]
+name = "truss-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, offline launcher for Clone Hero installs"
+license = "GPL-3.0"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "time"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The official launcher's manifests list each game file's BLAKE3 hash (base64url).
+blake3 = "1"
+base64 = "0.22"
+directories = "6"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "common-controls-v6"] }
+open = "5"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+# Signing in to Clone Hero (same HTTP stack as Truss).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "query", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Downloading builds from Clone Hero's GitHub releases: checked against GitHub's SHA-256, unzipped.
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
+# Comparing an install's files with an update's (zips store each file's CRC-32).
+crc32fast = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Keeps the Clone Hero session encrypted for this Windows user only.
+windows-dpapi = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,4 @@
+# Build the C/C++ runtime into the exe, so it runs on PCs without the
+# Visual C++ Redistributable installed (same as Truss).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

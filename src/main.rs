@@ -1,0 +1,1063 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Truss Launcher: a fast launcher for Clone Hero installs.
+
+mod account;
+mod files;
+mod installs;
+mod releases;
+mod style;
+mod update;
+
+use files::Event;
+use iced::widget::{Column, button, column, container, progress_bar, row, scrollable, space, text, text_input};
+use iced::{Alignment, Element, Font, Length, Task, Theme};
+use installs::{Install, Store};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
+
+pub fn main() -> iced::Result {
+    iced::application(App::boot, App::update, App::view)
+        .title("Truss Launcher")
+        .theme(App::theme)
+        .window_size((1000.0, 680.0))
+        .run()
+}
+
+/// Work on one install's files.
+#[derive(Debug, Clone)]
+enum Job {
+    Checking(usize, usize),
+    Checked(Arc<files::Report>),
+    Copying(usize, usize),
+    Copied(PathBuf),
+    Failed { copy: bool, message: String },
+}
+
+impl Job {
+    fn busy(&self) -> bool {
+        matches!(self, Job::Checking(..) | Job::Copying(..))
+    }
+}
+
+enum Status {
+    Info(String),
+    Error(String),
+}
+
+/// Signing in to Clone Hero.
+enum SignIn {
+    Idle,
+    Starting,
+    /// The browser has the sign-in page; `shape` is the latest status reply's form.
+    Waiting { url: String, shape: String },
+}
+
+struct App {
+    theme: Theme,
+    store: Store,
+    installs: Vec<Install>,
+    selected: Option<String>,
+    /// The install whose game is running (one at a time).
+    running: Option<String>,
+    jobs: HashMap<String, Job>,
+    status: Option<Status>,
+    /// The Clone Hero sign-in, given to the game on Play.
+    session: Option<account::Session>,
+    sign_in: SignIn,
+    sign_in_task: Option<iced::task::Handle>,
+    /// Versions to download (`None` while loading).
+    catalog: Option<Result<releases::Catalog, String>>,
+    /// The Versions page is showing instead of an install.
+    show_versions: bool,
+    /// The release whose notes are open, by tag.
+    notes_open: Option<String>,
+    /// Installs in progress or finished, by release tag.
+    downloads: HashMap<String, Download>,
+    /// In-place updates being checked, waiting for a yes, or applied, by install key.
+    updates: HashMap<String, Download>,
+}
+
+struct Download {
+    state: releases::Event,
+    handle: Option<iced::task::Handle>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    SignIn,
+    SignInEvent(account::Event),
+    CancelSignIn,
+    OpenSignInLink,
+    SignOut,
+    AccountChecked(Result<account::Account, account::Problem>),
+    /// Whether the game loaded the account after Play (`None`: couldn't tell).
+    GameSignedIn(Option<bool>),
+    Nothing,
+    ShowVersions,
+    LoadCatalog,
+    CatalogLoaded(Result<releases::Catalog, String>),
+    ToggleNotes(String),
+    InstallVersion(String),
+    InstallInto(String, Option<PathBuf>),
+    Installing(String, releases::Event),
+    CancelInstall(String),
+    /// Check what updating an install (by key) to the newest version would change.
+    UpdateCheck(String),
+    Updating(String, releases::Event),
+    ConfirmUpdate(String),
+    CancelUpdate(String),
+    RestoreBackup(PathBuf),
+    DeleteBackup(PathBuf),
+    BackupDone(Result<String, String>),
+    /// New installs: normal (true) or portable (false).
+    SetInstallNormal(bool),
+    MakePortable(String),
+    Refresh,
+    Select(String),
+    Play(String),
+    Exited(String, Result<u64, String>),
+    Args(String),
+    MakeDefault(String),
+    AddInstall,
+    Added(Option<PathBuf>),
+    Remove(String),
+    OpenFolder(PathBuf),
+    Check(String),
+    CopyTo(String),
+    CopyInto(String, Option<PathBuf>),
+    Job(String, Event),
+}
+
+impl App {
+    fn boot() -> (App, Task<Message>) {
+        let mut app = App {
+            theme: style::theme(),
+            store: Store::load(),
+            installs: Vec::new(),
+            selected: None,
+            running: None,
+            jobs: HashMap::new(),
+            status: None,
+            session: account::load(),
+            sign_in: SignIn::Idle,
+            sign_in_task: None,
+            catalog: None,
+            show_versions: false,
+            notes_open: None,
+            downloads: HashMap::new(),
+            updates: HashMap::new(),
+        };
+        app.reload();
+        if app.session.as_ref().is_some_and(account::Session::expired) {
+            app.session = None;
+            account::forget();
+            app.status = Some(Status::Info("Your Clone Hero sign-in ran out. Sign in again to play online with your account.".into()));
+        }
+        // Make sure the saved sign-in still works (and pick up a changed username).
+        let check = match &app.session {
+            Some(s) => Task::perform(account::me(s.session_token.clone()), Message::AccountChecked),
+            None => Task::none(),
+        };
+        let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
+        (app, Task::batch([check, catalog]))
+    }
+
+    fn theme(&self) -> Theme {
+        self.theme.clone()
+    }
+
+    fn reload(&mut self) {
+        self.installs = installs::discover(&self.store);
+        let listed = |k: &String| self.installs.iter().any(|i| &i.key == k);
+        if !self.selected.as_ref().is_some_and(listed) {
+            self.selected = self.store.default.clone().filter(listed).or_else(|| self.installs.first().map(|i| i.key.clone()));
+        }
+    }
+
+    fn save(&mut self) {
+        if let Err(e) = self.store.save() {
+            self.status = Some(Status::Error(format!("Couldn't save settings: {e}")));
+        }
+    }
+
+    fn find(&self, key: &str) -> Option<&Install> {
+        self.installs.iter().find(|i| i.key == key)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::SignIn => {
+                if let Some(h) = self.sign_in_task.take() {
+                    h.abort();
+                }
+                self.sign_in = SignIn::Starting;
+                self.status = None;
+                let (task, handle) = Task::run(account::sign_in(), Message::SignInEvent).abortable();
+                self.sign_in_task = Some(handle);
+                return task;
+            }
+            Message::SignInEvent(account::Event::Opened(url)) => {
+                if let Err(e) = open::that(&url) {
+                    self.status = Some(Status::Error(format!("Couldn't open your browser ({e}). Use Open link again.")));
+                }
+                self.sign_in = SignIn::Waiting { url, shape: String::new() };
+            }
+            Message::SignInEvent(account::Event::Waiting(shape)) => {
+                if let SignIn::Waiting { shape: s, .. } = &mut self.sign_in {
+                    *s = shape;
+                }
+            }
+            Message::SignInEvent(account::Event::Done(result)) => {
+                self.sign_in = SignIn::Idle;
+                self.sign_in_task = None;
+                match result {
+                    Ok(s) => {
+                        if let Err(e) = account::save(&s) {
+                            self.status = Some(Status::Error(format!("Signed in for now, but it wasn't saved: {e}")));
+                        } else {
+                            self.status = Some(Status::Info(format!("Signed in as {}. Play now starts Clone Hero signed in.", s.name())));
+                        }
+                        self.session = Some(s);
+                    }
+                    Err(e) => self.status = Some(Status::Error(e)),
+                }
+            }
+            Message::CancelSignIn => {
+                if let Some(h) = self.sign_in_task.take() {
+                    h.abort();
+                }
+                self.sign_in = SignIn::Idle;
+            }
+            Message::OpenSignInLink => {
+                if let SignIn::Waiting { url, .. } = &self.sign_in
+                    && let Err(e) = open::that(url)
+                {
+                    self.status = Some(Status::Error(format!("Couldn't open your browser: {e}")));
+                }
+            }
+            Message::SignOut => {
+                account::forget();
+                self.status = Some(Status::Info("Signed out. Play starts Clone Hero without your account.".into()));
+                if let Some(s) = self.session.take() {
+                    return Task::perform(account::sign_out(s.session_token), |_| Message::Nothing);
+                }
+            }
+            Message::AccountChecked(Ok(a)) => {
+                if let Some(s) = &mut self.session
+                    && (a.username.is_some() && a.username != s.username)
+                {
+                    s.username = a.username;
+                    s.account_id = a.account_id.or(s.account_id);
+                    let _ = account::save(s);
+                }
+            }
+            Message::AccountChecked(Err(account::Problem::SignedOut)) => {
+                self.session = None;
+                account::forget();
+                self.status = Some(Status::Info("Clone Hero no longer accepts your sign-in. Sign in again to play online with your account.".into()));
+            }
+            // Offline or the server's down: keep the sign-in, it may still work in the game.
+            Message::AccountChecked(Err(account::Problem::Unknown)) => {}
+            Message::GameSignedIn(seen) => {
+                self.status = match seen {
+                    Some(true) => Some(Status::Info("Clone Hero loaded your account ✓".into())),
+                    Some(false) => Some(Status::Error(
+                        "Clone Hero started but didn't load your account. Try signing out and in again; if it keeps happening, the game may want the sign-in passed differently.".into(),
+                    )),
+                    None => None,
+                };
+            }
+            Message::Nothing => {}
+            Message::ShowVersions => self.show_versions = true,
+            Message::LoadCatalog => {
+                self.catalog = None;
+                return Task::perform(releases::catalog(), Message::CatalogLoaded);
+            }
+            Message::CatalogLoaded(c) => self.catalog = Some(c),
+            Message::ToggleNotes(tag) => {
+                self.notes_open = if self.notes_open.as_ref() == Some(&tag) { None } else { Some(tag) };
+            }
+            Message::InstallVersion(tag) => {
+                let title = "Pick an empty folder (or make a new one) to install this version into";
+                return Task::perform(pick_folder(title), move |d| Message::InstallInto(tag, d));
+            }
+            Message::InstallInto(_, None) => {}
+            Message::InstallInto(tag, Some(dest)) => {
+                let Some(asset) = self.release(&tag).and_then(|r| r.asset.clone()) else { return Task::none() };
+                if self.downloads.get(&tag).is_some_and(|d| d.handle.is_some()) {
+                    return Task::none();
+                }
+                let portable = !self.store.install_normal;
+                let (task, handle) = Task::run(releases::install(tag.clone(), asset, dest, portable), {
+                    let tag = tag.clone();
+                    move |e| Message::Installing(tag.clone(), e)
+                })
+                .abortable();
+                self.downloads.insert(tag, Download { state: releases::Event::Downloading(0, 0), handle: Some(handle) });
+                return task;
+            }
+            Message::Installing(tag, e) => {
+                let finished = matches!(e, releases::Event::Installed(_) | releases::Event::Failed(_));
+                if let releases::Event::Installed(dest) = &e {
+                    let k = installs::key(dest);
+                    self.store.hidden.retain(|h| *h != k);
+                    if !self.store.added.iter().any(|d| installs::key(d) == k) {
+                        self.store.added.push(dest.clone());
+                    }
+                    self.save();
+                    self.reload();
+                }
+                let d = self.downloads.entry(tag).or_insert(Download { state: e.clone(), handle: None });
+                d.state = e;
+                if finished {
+                    d.handle = None;
+                }
+            }
+            Message::UpdateCheck(k) => {
+                let Some(i) = self.find(&k) else { return Task::none() };
+                let Some(r) = self.newer_than(i) else { return Task::none() };
+                let Some(asset) = r.asset.clone() else { return Task::none() };
+                let (tag, to, dir, from) = (r.tag.clone(), r.version.clone(), i.dir.clone(), i.version.clone());
+                let (task, handle) = Task::run(update::prepare(tag, asset, dir, from, to), {
+                    let k = k.clone();
+                    move |e| Message::Updating(k.clone(), e)
+                })
+                .abortable();
+                self.updates.insert(k, Download { state: releases::Event::Downloading(0, 0), handle: Some(handle) });
+                return task;
+            }
+            Message::Updating(k, e) => {
+                let waiting = matches!(e, releases::Event::Planned(_) | releases::Event::Updated | releases::Event::Failed(_));
+                if let releases::Event::Updated = e {
+                    self.reload();
+                    let v = self.find(&k).and_then(|i| i.version.clone()).unwrap_or_default();
+                    self.status = Some(Status::Info(format!("Updated to {v} ✓ The replaced files are kept, so you can go back.")));
+                    self.updates.remove(&k);
+                    return Task::none();
+                }
+                let u = self.updates.entry(k).or_insert(Download { state: e.clone(), handle: None });
+                u.state = e;
+                if waiting {
+                    u.handle = None;
+                }
+            }
+            Message::ConfirmUpdate(k) => {
+                if self.running.as_deref() == Some(k.as_str()) {
+                    self.status = Some(Status::Error("Close Clone Hero first: its files can't be replaced while it's running.".into()));
+                    return Task::none();
+                }
+                let Some(Download { state: releases::Event::Planned(plan), .. }) = self.updates.get(&k) else { return Task::none() };
+                let plan = plan.clone();
+                let task = Task::run(update::apply(plan), {
+                    let k = k.clone();
+                    move |e| Message::Updating(k.clone(), e)
+                });
+                // Not cancellable once files start moving: it finishes, or puts everything back.
+                self.updates.insert(k, Download { state: releases::Event::Applying(0, 0), handle: None });
+                return task;
+            }
+            Message::CancelUpdate(k) => {
+                if let Some(u) = self.updates.remove(&k) {
+                    if let Some(h) = u.handle {
+                        h.abort();
+                    }
+                    // Said no to the plan: the ~900 MB download isn't kept around.
+                    if let releases::Event::Planned(plan) = u.state {
+                        let _ = std::fs::remove_file(&plan.zip);
+                    }
+                }
+            }
+            Message::RestoreBackup(path) => {
+                let Some(b) = self.installs.iter().flat_map(|i| &i.backups).find(|b| b.path == path).cloned() else { return Task::none() };
+                if self.installs.iter().any(|i| b.path.starts_with(&i.dir) && self.running.as_deref() == Some(i.key.as_str())) {
+                    self.status = Some(Status::Error("Close Clone Hero first: its files can't be replaced while it's running.".into()));
+                    return Task::none();
+                }
+                let back = b.from.clone().unwrap_or_else(|| "the earlier version".into());
+                return Task::perform(update::restore(b), move |r| Message::BackupDone(r.map(|_| format!("Went back to {back} ✓"))));
+            }
+            Message::DeleteBackup(path) => {
+                return Task::perform(update::delete_backup(path), |r| Message::BackupDone(r.map(|_| "Backup deleted.".to_string())));
+            }
+            Message::SetInstallNormal(normal) => {
+                self.store.install_normal = normal;
+                self.save();
+            }
+            Message::MakePortable(k) => {
+                let Some(dir) = self.find(&k).map(|i| i.dir.clone()) else { return Task::none() };
+                self.status = Some(match installs::make_portable(&dir) {
+                    Ok(()) => Status::Info("Made portable ✓ Next time it starts, Clone Hero keeps its settings and scores in this folder.".into()),
+                    Err(e) => Status::Error(format!("Couldn't make it portable: {e}")),
+                });
+                self.reload();
+            }
+            Message::BackupDone(r) => {
+                self.reload();
+                self.status = Some(match r {
+                    Ok(m) => Status::Info(m),
+                    Err(e) => Status::Error(e),
+                });
+            }
+            Message::CancelInstall(tag) => {
+                if let Some(d) = self.downloads.remove(&tag)
+                    && let Some(h) = d.handle
+                {
+                    h.abort();
+                }
+                self.status = Some(Status::Info("Stopped. What was downloaded is kept: install again to carry on from there.".into()));
+            }
+            Message::Refresh => {
+                self.status = None;
+                self.reload();
+            }
+            Message::Select(k) => {
+                self.selected = Some(k);
+                self.show_versions = false;
+            }
+            Message::Play(k) => {
+                let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
+                let (exe, dir) = (i.exe.clone(), i.dir.clone());
+                let mut args = Vec::new();
+                if let Some(s) = &self.session {
+                    args.push("--lbsToken".to_string());
+                    args.push(s.game_token().to_string());
+                }
+                args.extend(installs::split_args(self.store.installs.get(&k).map_or("", |p| p.args.as_str())));
+                self.running = Some(k.clone());
+                self.status = None;
+                let game = Task::perform(play(exe, dir, args), move |r| Message::Exited(k, r));
+                if self.session.is_none() {
+                    return game;
+                }
+                let check = Task::perform(account::game_loaded_account(std::time::SystemTime::now()), Message::GameSignedIn);
+                return Task::batch([game, check]);
+            }
+            Message::Exited(k, r) => {
+                self.running = None;
+                match r {
+                    Ok(secs) => {
+                        let p = self.store.prefs(&k);
+                        p.playtime += secs;
+                        p.last_played = Some(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string());
+                        self.save();
+                    }
+                    Err(e) => self.status = Some(Status::Error(e)),
+                }
+            }
+            Message::Args(s) => {
+                if let Some(k) = self.selected.clone() {
+                    self.store.prefs(&k).args = s;
+                    self.save();
+                }
+            }
+            Message::MakeDefault(k) => {
+                self.store.default = Some(k);
+                self.save();
+            }
+            Message::AddInstall => return Task::perform(pick_folder("Pick a Clone Hero folder"), Message::Added),
+            Message::Added(None) => {}
+            Message::Added(Some(dir)) => {
+                if !dir.join(installs::EXE).is_file() {
+                    self.status = Some(Status::Error(format!("There's no {} in {}", installs::EXE, dir.display())));
+                    return Task::none();
+                }
+                let k = installs::key(&dir);
+                self.store.hidden.retain(|h| h != &k);
+                if !self.store.added.iter().any(|d| installs::key(d) == k) {
+                    self.store.added.push(dir);
+                }
+                self.save();
+                self.reload();
+                self.selected = Some(k);
+            }
+            Message::Remove(k) => {
+                self.store.added.retain(|d| installs::key(d) != k);
+                if !self.store.hidden.contains(&k) {
+                    self.store.hidden.push(k.clone());
+                }
+                if self.store.default.as_ref() == Some(&k) {
+                    self.store.default = None;
+                }
+                if self.selected.as_ref() == Some(&k) {
+                    self.selected = None;
+                }
+                self.save();
+                self.reload();
+                self.status = Some(Status::Info("Taken off the list. Nothing was deleted: add the folder again to bring it back.".into()));
+            }
+            Message::OpenFolder(p) => {
+                if let Err(e) = open::that(&p) {
+                    self.status = Some(Status::Error(format!("Couldn't open {}: {e}", p.display())));
+                }
+            }
+            Message::Check(k) => {
+                let Some((dir, manifest)) = self.find(&k).and_then(|i| Some((i.dir.clone(), i.manifest.clone()?))) else { return Task::none() };
+                self.jobs.insert(k.clone(), Job::Checking(0, 0));
+                return Task::run(files::check(dir, manifest), move |e| Message::Job(k.clone(), e));
+            }
+            Message::CopyTo(k) => {
+                return Task::perform(pick_folder("Pick an empty folder to copy this version into"), move |d| Message::CopyInto(k, d));
+            }
+            Message::CopyInto(_, None) => {}
+            Message::CopyInto(k, Some(dest)) => {
+                let Some((src, manifest)) = self.find(&k).and_then(|i| Some((i.dir.clone(), i.manifest.clone()?))) else { return Task::none() };
+                if installs::key(&dest).starts_with(&k) {
+                    self.jobs.insert(k, Job::Failed { copy: true, message: "Pick a folder outside this install".into() });
+                    return Task::none();
+                }
+                self.jobs.insert(k.clone(), Job::Copying(0, 0));
+                return Task::run(files::copy(src, dest, manifest), move |e| Message::Job(k.clone(), e));
+            }
+            Message::Job(k, e) => {
+                let copy = matches!(self.jobs.get(&k), Some(Job::Copying(..)));
+                let job = match e {
+                    Event::Progress(d, t) if copy => Job::Copying(d, t),
+                    Event::Progress(d, t) => Job::Checking(d, t),
+                    Event::Checked(r) => Job::Checked(r),
+                    Event::Copied(dest) => {
+                        self.store.hidden.retain(|h| *h != installs::key(&dest));
+                        self.store.added.push(dest.clone());
+                        self.save();
+                        self.reload();
+                        Job::Copied(dest)
+                    }
+                    Event::Failed(message) => Job::Failed { copy, message },
+                };
+                self.jobs.insert(k, job);
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let mut header = row![text("Truss Launcher").size(20).font(BOLD), space().width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        header = header.push(self.account_view());
+        header = header.push(small("Refresh", Some(Message::Refresh)));
+        header = header.push(small("Add install…", Some(Message::AddInstall)));
+        if let Some(d) = self.store.default.as_deref().and_then(|k| self.find(k)).filter(|i| i.exists) {
+            let label = format!("Play {}", d.version.as_deref().unwrap_or("default"));
+            header = header.push(
+                button(text(label).size(13).font(BOLD))
+                    .padding([6, 16])
+                    .style(button::primary)
+                    .on_press_maybe(self.running.is_none().then(|| Message::Play(d.key.clone()))),
+            );
+        }
+
+        let list = Column::with_children(self.installs.iter().map(|i| self.list_row(i))).spacing(4).padding(6);
+        let get = button(column![text("Download a version…").size(14).font(BOLD), text("From Clone Hero's GitHub").size(12).style(style::muted_text)].spacing(3))
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(style::list_item(self.show_versions))
+            .on_press(Message::ShowVersions);
+        let sidebar = container(column![scrollable(list).height(Length::Fill), container(get).padding(6)]).width(290).height(Length::Fill).style(style::panel);
+
+        let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
+            _ if self.show_versions => self.versions_view(),
+            Some(i) => self.detail(i),
+            None => column![
+                text("No Clone Hero installs found").size(16).font(BOLD),
+                hint("Add one with Add install…, or install the game with the official launcher."),
+            ]
+            .spacing(6)
+            .padding(20)
+            .into(),
+        };
+        let body = row![sidebar, scrollable(detail).width(Length::Fill).height(Length::Fill)].spacing(16);
+
+        let mut page = column![header, body].spacing(14).padding(18);
+        if let Some(s) = &self.status {
+            page = page.push(match s {
+                Status::Info(m) => text(m).size(12).style(style::muted_text),
+                Status::Error(m) => text(m).size(12).style(style::bad_text),
+            });
+        }
+        container(page).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn release(&self, tag: &str) -> Option<&releases::Release> {
+        self.catalog.as_ref()?.as_ref().ok()?.releases.iter().find(|r| r.tag == tag)
+    }
+
+    /// A downloadable version newer than this install, on its channel.
+    fn newer_than(&self, i: &Install) -> Option<&releases::Release> {
+        let catalog = self.catalog.as_ref()?.as_ref().ok()?;
+        let ptb = i.channel.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("ptb")) || i.tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("ptb"));
+        let newest = catalog.newest(ptb)?;
+        (installs::version_order(&Some(newest.version.clone())) > installs::version_order(&i.version)).then_some(newest)
+    }
+
+    fn versions_view(&self) -> Element<'_, Message> {
+        let mut col = column![
+            row![text("Download a version").size(22).font(BOLD), space().width(Length::Fill), small("Reload", Some(Message::LoadCatalog))].align_y(Alignment::Center),
+            hint("From Clone Hero's own GitHub releases, checked against GitHub's checksum. Each version installs into a new folder you pick; nothing you already have is changed."),
+        ]
+        .spacing(14)
+        .padding([4, 8]);
+        let normal = self.store.install_normal;
+        let pick = |label: &'static str, chosen: bool, m: Message| button(text(label).size(13)).padding([5, 12]).style(style::choice(chosen)).on_press(m);
+        col = col.push(
+            column![
+                row![
+                    text("Install as").size(13),
+                    pick("Portable", !normal, Message::SetInstallNormal(false)),
+                    pick("Normal", normal, Message::SetInstallNormal(true)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                hint(if normal {
+                    "Normal: shares its settings and scores with your other normal installs."
+                } else {
+                    "Portable: keeps its settings, scores and songs folder inside its own folder, shared with nothing. Deleting the folder deletes them too."
+                }),
+            ]
+            .spacing(6),
+        );
+
+        let catalog = match &self.catalog {
+            None => return col.push(hint("Loading the list from GitHub…")).into(),
+            Some(Err(e)) => return col.push(text(e.clone()).size(13).style(style::bad_text)).into(),
+            Some(Ok(c)) => c,
+        };
+        for (v, date) in &catalog.launcher_only {
+            col = col.push(text(format!("{v} ({date}) is out, but not on GitHub yet: get it with the official launcher for now.")).size(13).style(style::warn_text));
+        }
+        let have: Vec<&str> = self.installs.iter().filter_map(|i| i.version.as_deref()).collect();
+        let mut skipped = 0;
+        for r in &catalog.releases {
+            let Some(asset) = &r.asset else {
+                skipped += 1;
+                continue;
+            };
+            col = col.push(self.release_row(r, asset, have.contains(&r.version.as_str())));
+        }
+        if skipped > 0 {
+            col = col.push(hint(format!("{skipped} older versions are installers or 7z archives rather than zips, so they aren't listed.")));
+        }
+        col.into()
+    }
+
+    fn release_row<'a>(&'a self, r: &'a releases::Release, asset: &releases::Asset, installed: bool) -> Element<'a, Message> {
+        let download = self.downloads.get(&r.tag);
+        let busy = download.is_some_and(|d| d.handle.is_some());
+        let mut top = row![
+            text(r.version.as_str()).size(15).font(BOLD),
+            container(text(if r.ptb { "ptb" } else { "stable" }).size(11)).padding([1, 6]).style(style::badge),
+            text(r.date.as_str()).size(12).style(style::muted_text),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if installed {
+            top = top.push(text("installed").size(12).style(style::good_text));
+        }
+        top = top.push(space().width(Length::Fill));
+        if !r.notes.is_empty() {
+            let open = self.notes_open.as_deref() == Some(r.tag.as_str());
+            top = top.push(button(text(if open { "Hide notes" } else { "Notes" }).size(12)).padding([4, 8]).style(style::subtle).on_press(Message::ToggleNotes(r.tag.clone())));
+        }
+        top = top.push(text(format!("{} MB", asset.size / (1 << 20))).size(12).style(style::muted_text));
+        top = top.push(if busy {
+            small("Cancel", Some(Message::CancelInstall(r.tag.clone())))
+        } else {
+            button(text("Install…").size(13)).padding([6, 12]).style(button::primary).on_press(Message::InstallVersion(r.tag.clone())).into()
+        });
+
+        let mut c = column![top].spacing(8);
+        if let Some(d) = download {
+            c = c.push(match &d.state {
+                releases::Event::Downloading(done, total) => {
+                    let mb = |b: u64| b / (1 << 20);
+                    progress_mb(format!("Downloading… {} of {} MB", mb(*done), mb(*total)), *done, *total)
+                }
+                releases::Event::Checking => hint("Checking the download against GitHub's checksum…"),
+                releases::Event::Unpacking(done, total) => progress(format!("Unpacking… {done} of {total} files"), *done, *total),
+                releases::Event::Installed(dest) => text(format!("Installed in {} ✓ It's in your list.", dest.display())).size(13).style(style::good_text).into(),
+                releases::Event::Failed(e) => text(e.clone()).size(13).style(style::bad_text).into(),
+                // Update-only steps; installs never send them.
+                _ => space().height(0).into(),
+            });
+        }
+        if self.notes_open.as_deref() == Some(r.tag.as_str()) {
+            let notes: String = r.notes.chars().take(3000).collect();
+            c = c.push(text(notes).size(12).style(style::muted_text));
+        }
+        container(c).padding([10, 14]).width(Length::Fill).style(style::panel).into()
+    }
+
+    /// Who's signed in, or the button to sign in.
+    fn account_view(&self) -> Element<'_, Message> {
+        let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
+        match (&self.session, &self.sign_in) {
+            (_, SignIn::Starting) => text("Starting sign-in…").size(13).style(style::muted_text).into(),
+            (_, SignIn::Waiting { shape, .. }) => {
+                let waiting = text("Finish signing in in your browser…").size(13).style(style::accent_text);
+                // Hover shows the server's latest status reply (its form only), for when a sign-in stalls.
+                let waiting = iced::widget::tooltip(
+                    waiting,
+                    container(text(if shape.is_empty() { "Waiting for Clone Hero's reply".to_string() } else { format!("Status: {shape}") }).size(11))
+                        .padding([4, 8])
+                        .style(style::panel),
+                    iced::widget::tooltip::Position::Bottom,
+                );
+                row![waiting, quiet("Open link again", Message::OpenSignInLink), quiet("Cancel", Message::CancelSignIn)]
+                    .spacing(4)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+            (Some(s), SignIn::Idle) => row![text("●").size(11).style(style::good_text), text(s.name()).size(13), quiet("Sign out", Message::SignOut)]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+            (None, SignIn::Idle) => small("Sign in", Some(Message::SignIn)),
+        }
+    }
+
+    fn list_row<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let selected = !self.show_versions && self.selected.as_deref() == Some(i.key.as_str());
+        let mut top = row![text(i.version.clone().unwrap_or_else(|| "Unknown version".into())).size(14).font(BOLD)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if self.running.as_deref() == Some(i.key.as_str()) {
+            top = top.push(text("● running").size(11).style(style::good_text));
+        }
+        top = top.push(space().width(Length::Fill));
+        if self.store.default.as_deref() == Some(i.key.as_str()) {
+            top = top.push(text("★").size(12).style(style::accent_text));
+        }
+        if let Some(c) = &i.channel {
+            top = top.push(container(text(c.as_str()).size(11)).padding([1, 6]).style(style::badge));
+        }
+        let sub = if i.exists {
+            text(i.short_dir()).size(12).style(style::muted_text)
+        } else {
+            text(format!("Not found: {}", i.short_dir())).size(12).style(style::warn_text)
+        };
+        button(column![top, sub].spacing(3))
+            .width(Length::Fill)
+            .padding([8, 10])
+            .style(style::list_item(selected))
+            .on_press(Message::Select(i.key.clone()))
+            .into()
+    }
+
+    fn detail<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let k = &i.key;
+        let prefs = self.store.installs.get(k);
+        let job = self.jobs.get(k);
+        let updating = self.updates.get(k).is_some_and(|u| matches!(u.state, releases::Event::Applying(..)));
+        let busy = job.is_some_and(Job::busy) || updating;
+
+        let mut facts: Vec<String> = i.channel.iter().chain(&i.tag).cloned().collect();
+        facts.push(if i.portable { "portable" } else { "normal install" }.into());
+        facts.push(if i.official { "from the official launcher" } else { "added by you" }.into());
+        let play_label = if self.running.as_deref() == Some(k.as_str()) { "Running…" } else { "Play" };
+        let play = button(text(play_label).size(15).font(BOLD))
+            .padding([10, 30])
+            .style(button::primary)
+            .on_press_maybe((self.running.is_none() && i.exists && !busy).then(|| Message::Play(k.clone())));
+        let heading = row![
+            column![text(i.title()).size(22).font(BOLD), text(facts.join(" · ")).size(13).style(style::muted_text)].spacing(4),
+            space().width(Length::Fill),
+            play,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let folder = row![
+            text(i.dir.display().to_string()).size(12).style(style::muted_text),
+            space().width(Length::Fill),
+            small("Open folder", Some(Message::OpenFolder(i.dir.clone()))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let ours = prefs.map_or(0, |p| p.playtime);
+        let last = [i.official_last_played.as_deref(), prefs.and_then(|p| p.last_played.as_deref())].into_iter().flatten().max();
+        let stats = row![
+            stat("Played", duration(i.official_playtime + ours)),
+            stat("Last played", last.map_or("never".into(), when)),
+            stat("Through Truss Launcher", duration(ours)),
+        ]
+        .spacing(36);
+
+        let options = section(
+            "Launch options",
+            column![
+                text_input("e.g. -screen-fullscreen 0 -screen-width 1920 -screen-height 1080", prefs.map_or("", |p| p.args.as_str()))
+                    .on_input(Message::Args)
+                    .size(13)
+                    .padding([6, 8]),
+                hint("Passed to Clone Hero when it starts. Put quotes around anything with spaces."),
+            ]
+            .spacing(6),
+        );
+
+        let can_use_files = i.manifest.is_some() && i.exists && !busy;
+        let check = section(
+            "Game files",
+            column![row![small("Check files", can_use_files.then(|| Message::Check(k.clone())))], self.check_view(i, job)].spacing(8),
+        );
+        let keep = section(
+            "Keep this version",
+            column![
+                hint("Copies this version's game files (not songs, settings or mods) into a folder of its own, so updating this install won't replace it. The copy is added to the list."),
+                row![small("Copy to…", can_use_files.then(|| Message::CopyTo(k.clone())))],
+                self.copy_view(job),
+            ]
+            .spacing(8),
+        );
+
+        let is_default = self.store.default.as_deref() == Some(k.as_str());
+        let footer = row![
+            small(if is_default { "Default ★" } else { "Make default" }, (!is_default).then(|| Message::MakeDefault(k.clone()))),
+            space().width(Length::Fill),
+            button(text("Remove from list").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::Remove(k.clone())),
+        ]
+        .align_y(Alignment::Center);
+
+        let mut col = column![heading, folder].spacing(18).padding([4, 8]);
+        if i.exists && !i.portable {
+            col = col.push(section(
+                "Normal install",
+                column![
+                    row![
+                        hint("Shares its settings and scores with your other normal installs."),
+                        space().width(Length::Fill),
+                        small("Make portable", Some(Message::MakePortable(k.clone()))),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    hint("Portable keeps them in this folder instead, shared with nothing. It starts with fresh settings and no scores here; the shared ones stay where they are for your other installs."),
+                ]
+                .spacing(6),
+            ));
+        }
+        if let Some(newer) = self.newer_than(i)
+            && i.exists
+        {
+            col = col.push(section("Update", self.update_view(i, newer)));
+        }
+        if !i.exists {
+            col = col.push(text(format!("{} isn't in this folder any more.", installs::EXE)).size(13).style(style::warn_text));
+        }
+        col = col.push(stats).push(options).push(check).push(keep);
+        if !i.backups.is_empty() {
+            col = col.push(section("Undo an update", self.backups_view(i)));
+        }
+        col.push(footer).into()
+    }
+
+    fn update_view<'a>(&'a self, i: &'a Install, newer: &'a releases::Release) -> Element<'a, Message> {
+        let k = &i.key;
+        let to = newer.version.as_str();
+        let cancel = || small("Cancel", Some(Message::CancelUpdate(k.clone())));
+        match self.updates.get(k).map(|u| &u.state) {
+            None | Some(releases::Event::Installed(_) | releases::Event::Updated | releases::Event::Unpacking(..)) => {
+                let mut c = column![
+                    row![
+                        text(format!("Clone Hero {to} is out.")).size(13).style(style::accent_text),
+                        space().width(Length::Fill),
+                        button(text(format!("Update to {to}…")).size(13)).padding([6, 12]).style(button::primary).on_press(Message::UpdateCheck(k.clone())),
+                    ]
+                    .align_y(Alignment::Center),
+                    hint(format!("Downloads {to} ({} MB) and shows exactly what would change first; nothing in this folder changes until you confirm.", newer.asset.as_ref().map_or(0, |a| a.size >> 20))),
+                ]
+                .spacing(8);
+                if i.official {
+                    c = c.push(hint("The official launcher also manages this folder. After updating here it may still show the old version, or offer to repair the folder back to it."));
+                }
+                c.into()
+            }
+            Some(releases::Event::Downloading(done, total)) => {
+                column![progress_mb(format!("Downloading {to}… {} of {} MB", done >> 20, total >> 20), *done, *total), row![cancel()]].spacing(8).into()
+            }
+            Some(releases::Event::Checking) => column![hint("Checking the download against GitHub's checksum…"), row![cancel()]].spacing(8).into(),
+            Some(releases::Event::Comparing(d, t)) => column![progress(format!("Comparing with your files… {d} of {t}"), *d, *t), row![cancel()]].spacing(8).into(),
+            Some(releases::Event::Planned(plan)) => self.plan_view(k, plan),
+            Some(releases::Event::Applying(d, t)) => progress(format!("Updating… {d} of {t} steps. Don't start the game until it's done."), *d, *t),
+            Some(releases::Event::Failed(e)) => column![
+                text(e.clone()).size(13).style(style::bad_text),
+                row![small("Try again", Some(Message::UpdateCheck(k.clone()))), small("Dismiss", Some(Message::CancelUpdate(k.clone())))].spacing(8),
+            ]
+            .spacing(8)
+            .into(),
+        }
+    }
+
+    fn plan_view<'a>(&'a self, k: &'a str, plan: &'a update::Plan) -> Element<'a, Message> {
+        let from = plan.from.as_deref().unwrap_or("this version");
+        if plan.add.is_empty() && plan.replace.is_empty() {
+            return column![
+                hint(format!("Every game file already matches {}; there's nothing to update.", plan.to)),
+                row![small("OK", Some(Message::CancelUpdate(k.to_string())))],
+            ]
+            .spacing(8)
+            .into();
+        }
+        let mut c = column![
+            text(format!(
+                "Updating {from} → {}: {} files replaced, {} added, {} already the same ({} MB to write).",
+                plan.to,
+                plan.replace.len(),
+                plan.add.len(),
+                plan.same,
+                plan.bytes >> 20
+            ))
+            .size(13),
+        ]
+        .spacing(4);
+        if plan.songs > 0 {
+            c = c.push(hint(format!(
+                "{} of them are the game's built-in songs (Clone Hero_Data/StreamingAssets/songs). Your own songs, settings and PlayerData aren't part of the update and won't be touched.",
+                plan.songs
+            )));
+        } else {
+            c = c.push(hint("Your songs, settings and PlayerData aren't part of the update and won't be touched."));
+        }
+        let names: Vec<String> = plan.replace.iter().map(|p| format!("replace  {p}")).chain(plan.add.iter().map(|p| format!("add      {p}"))).collect();
+        for n in names.iter().take(10) {
+            c = c.push(text(n.clone()).size(12).font(Font::MONOSPACE).style(style::muted_text));
+        }
+        if names.len() > 10 {
+            c = c.push(hint(format!("and {} more", names.len() - 10)));
+        }
+        c = c.push(hint(format!("The {} replaced files are kept in a backup inside this folder, so you can go back to {from}.", plan.replace.len())));
+        c.push(
+            row![
+                button(text("Update now").size(13).font(BOLD)).padding([6, 14]).style(button::primary).on_press(Message::ConfirmUpdate(k.to_string())),
+                small("Cancel", Some(Message::CancelUpdate(k.to_string()))),
+            ]
+            .spacing(8),
+        )
+        .into()
+    }
+
+    fn backups_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let mut c = column![].spacing(10);
+        for b in &i.backups {
+            let from = b.from.as_deref().unwrap_or("the earlier version");
+            c = c.push(
+                column![
+                    text(format!("Updated {from} → {} on {}. Kept: {} replaced files ({} MB).", b.to, when(&b.made), b.replaced.len(), b.bytes >> 20)).size(13),
+                    row![
+                        small("Go back to this", Some(Message::RestoreBackup(b.path.clone()))),
+                        button(text("Delete backup").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::DeleteBackup(b.path.clone())),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(6),
+            );
+        }
+        c.push(hint("Going back puts the replaced files back and removes the ones the update added.")).into()
+    }
+
+    fn check_view<'a>(&self, i: &Install, job: Option<&Job>) -> Element<'a, Message> {
+        match job {
+            Some(Job::Checking(d, t)) => progress(format!("Checking… {d} of {t} files"), *d, *t),
+            Some(Job::Checked(r)) if r.all_good() => {
+                let v = i.version.as_deref().unwrap_or("version");
+                text(format!("All {} game files match the official {v} ✓", r.good)).size(13).style(style::good_text).into()
+            }
+            Some(Job::Checked(r)) => {
+                let mut c = column![
+                    text(format!("{} match · {} changed · {} missing", r.good, r.changed.len(), r.missing.len())).size(13).style(style::warn_text)
+                ]
+                .spacing(3);
+                let names = r.missing.iter().map(|p| format!("missing  {p}")).chain(r.changed.iter().map(|p| format!("changed  {p}")));
+                let shown: Vec<String> = names.collect();
+                for n in shown.iter().take(12) {
+                    c = c.push(text(n.clone()).size(12).font(Font::MONOSPACE).style(style::muted_text));
+                }
+                if shown.len() > 12 {
+                    c = c.push(hint(format!("and {} more", shown.len() - 12)));
+                }
+                c.push(hint("Mods replace some files on purpose. Otherwise, reinstalling this version from the official launcher restores them.")).into()
+            }
+            Some(Job::Failed { copy: false, message }) => text(message.clone()).size(13).style(style::bad_text).into(),
+            _ if i.manifest.is_none() => hint("The official launcher hasn't saved a file list for this version, so its files can't be checked or copied."),
+            _ => hint("Compares each game file with the official launcher's list for this version. Only reads; changes nothing."),
+        }
+    }
+
+    fn copy_view<'a>(&self, job: Option<&Job>) -> Element<'a, Message> {
+        match job {
+            Some(Job::Copying(d, t)) => progress(format!("Copying… {d} of {t} files"), *d, *t),
+            Some(Job::Copied(p)) => text(format!("Copied to {} ✓", p.display())).size(13).style(style::good_text).into(),
+            Some(Job::Failed { copy: true, message }) => text(message.clone()).size(13).style(style::bad_text).into(),
+            _ => space().height(0).into(),
+        }
+    }
+}
+
+async fn play(exe: PathBuf, dir: PathBuf, args: Vec<String>) -> Result<u64, String> {
+    let start = std::time::Instant::now();
+    let mut child = tokio::process::Command::new(&exe)
+        .current_dir(&dir)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("Couldn't start Clone Hero: {e}"))?;
+    child.wait().await.map_err(|e| format!("Lost track of Clone Hero: {e}"))?;
+    Ok(start.elapsed().as_secs())
+}
+
+async fn pick_folder(title: &'static str) -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new().set_title(title).pick_folder().await.map(|h| h.path().to_path_buf())
+}
+
+fn small<'a>(label: &'a str, on_press: Option<Message>) -> Element<'a, Message> {
+    button(text(label).size(13)).padding([6, 12]).style(style::secondary).on_press_maybe(on_press).into()
+}
+
+fn hint<'a>(s: impl Into<String>) -> Element<'a, Message> {
+    text(s.into()).size(12).style(style::muted_text).into()
+}
+
+fn stat<'a>(label: &'a str, value: String) -> Element<'a, Message> {
+    column![text(label).size(12).style(style::muted_text), text(value).size(17).font(BOLD)].spacing(2).into()
+}
+
+fn section<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(column![text(title).size(13).font(BOLD), content.into()].spacing(8)).padding([12, 14]).width(Length::Fill).style(style::panel).into()
+}
+
+fn progress<'a>(label: String, done: usize, total: usize) -> Element<'a, Message> {
+    column![text(label).size(12).style(style::muted_text), progress_bar(0.0..=total.max(1) as f32, done as f32).girth(6)].spacing(6).into()
+}
+
+fn progress_mb<'a>(label: String, done: u64, total: u64) -> Element<'a, Message> {
+    column![text(label).size(12).style(style::muted_text), progress_bar(0.0..=total.max(1) as f32, done as f32).girth(6)].spacing(6).into()
+}
+
+fn duration(secs: u64) -> String {
+    let (h, m) = (secs / 3600, secs % 3600 / 60);
+    match (h, m, secs) {
+        (0, 0, 0) => "not yet".into(),
+        (0, 0, _) => "under a minute".into(),
+        (0, m, _) => format!("{m}m"),
+        (h, m, _) => format!("{h}h {m}m"),
+    }
+}
+
+/// "2026-12-10T10:40:10.702968" → "10 Dec 2026, 10:40".
+fn when(iso: &str) -> String {
+    chrono::NaiveDateTime::parse_from_str(iso.get(..19).unwrap_or(iso), "%Y-%m-%dT%H:%M:%S")
+        .map(|d| d.format("%-d %b %Y, %H:%M").to_string())
+        .unwrap_or_else(|_| iso.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(0), "not yet");
+        assert_eq!(duration(30), "under a minute");
+        assert_eq!(duration(52851), "14h 40m");
+        assert_eq!(when("2026-12-10T10:40:10.702968"), "10 Dec 2026, 10:40");
+    }
+}
