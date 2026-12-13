@@ -30,8 +30,8 @@ fn client(total_timeout: bool) -> reqwest::Client {
     b.build().expect("HTTP client")
 }
 
-static API: LazyLock<reqwest::Client> = LazyLock::new(|| client(true));
-static DOWNLOAD: LazyLock<reqwest::Client> = LazyLock::new(|| client(false));
+pub(crate) static API: LazyLock<reqwest::Client> = LazyLock::new(|| client(true));
+pub(crate) static DOWNLOAD: LazyLock<reqwest::Client> = LazyLock::new(|| client(false));
 
 #[derive(Debug, Clone)]
 pub struct Release {

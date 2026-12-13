@@ -6,7 +6,7 @@ description = "A fast, offline launcher for Clone Hero installs"
 license = "GPL-3.0"
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio"] }
+iced = { version = "0.14", features = ["tokio", "image"] }
 tokio = { version = "1", features = ["rt-multi-thread", "process", "time"] }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -40,3 +40,6 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[build-dependencies]
+winresource = "0.1.34"

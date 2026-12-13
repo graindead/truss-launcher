@@ -5,6 +5,7 @@ mod account;
 mod files;
 mod installs;
 mod releases;
+mod self_update;
 mod style;
 mod update;
 
@@ -22,7 +23,11 @@ pub fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("Truss Launcher")
         .theme(App::theme)
-        .window_size((1000.0, 680.0))
+        .window(iced::window::Settings {
+            size: iced::Size::new(1000.0, 680.0),
+            icon: iced::window::icon::from_file_data(include_bytes!("../assets/truss-launcher-256.png"), None).ok(),
+            ..Default::default()
+        })
         .run()
 }
 
@@ -78,6 +83,19 @@ struct App {
     downloads: HashMap<String, Download>,
     /// In-place updates being checked, waiting for a yes, or applied, by install key.
     updates: HashMap<String, Download>,
+    self_update: SelfUpdate,
+}
+
+/// Updating Truss Launcher itself.
+enum SelfUpdate {
+    Idle,
+    Checking { manual: bool },
+    UpToDate,
+    Available(self_update::Release),
+    Installing(self_update::Release, f32),
+    /// Installed; restarting runs this version.
+    Ready(String),
+    Failed(String),
 }
 
 struct Download {
@@ -129,6 +147,13 @@ enum Message {
     CopyTo(String),
     CopyInto(String, Option<PathBuf>),
     Job(String, Event),
+    CheckSelfUpdate,
+    SelfUpdateChecked(Result<Option<self_update::Release>, String>),
+    InstallSelfUpdate,
+    SelfUpdateEvent(self_update::Event),
+    RestartForUpdate,
+    DismissSelfUpdate,
+    OpenReleasePage(String),
 }
 
 impl App {
@@ -149,7 +174,9 @@ impl App {
             notes_open: None,
             downloads: HashMap::new(),
             updates: HashMap::new(),
+            self_update: SelfUpdate::Checking { manual: false },
         };
+        self_update::cleanup_old();
         app.reload();
         if app.session.as_ref().is_some_and(account::Session::expired) {
             app.session = None;
@@ -162,7 +189,8 @@ impl App {
             None => Task::none(),
         };
         let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
-        (app, Task::batch([check, catalog]))
+        let me = Task::perform(self_update::check(), Message::SelfUpdateChecked);
+        (app, Task::batch([check, catalog, me]))
     }
 
     fn theme(&self) -> Theme {
@@ -187,8 +215,78 @@ impl App {
         self.installs.iter().find(|i| i.key == key)
     }
 
+    /// Why the launcher can't restart right now, if it can't.
+    fn busy_reason(&self) -> Option<&'static str> {
+        if self.running.is_some() {
+            Some("Close the game first: the launcher is timing your playtime.")
+        } else if self.updates.values().any(|u| u.handle.is_some() || matches!(u.state, releases::Event::Applying(..))) {
+            Some("Wait for the game update to finish.")
+        } else if self.downloads.values().any(|d| d.handle.is_some()) {
+            Some("Wait for the download to finish, or cancel it.")
+        } else if self.jobs.values().any(Job::busy) {
+            Some("Wait for the file check or copy to finish.")
+        } else {
+            None
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::CheckSelfUpdate => {
+                self.self_update = SelfUpdate::Checking { manual: true };
+                return Task::perform(self_update::check(), Message::SelfUpdateChecked);
+            }
+            Message::SelfUpdateChecked(r) => {
+                let manual = matches!(self.self_update, SelfUpdate::Checking { manual: true });
+                self.self_update = match r {
+                    Ok(Some(rel)) => SelfUpdate::Available(rel),
+                    Ok(None) if manual => SelfUpdate::UpToDate,
+                    Err(e) if manual => SelfUpdate::Failed(e),
+                    // A quiet check at start-up says nothing when there's nothing to say.
+                    _ => SelfUpdate::Idle,
+                };
+            }
+            Message::InstallSelfUpdate => {
+                let SelfUpdate::Available(rel) = &self.self_update else { return Task::none() };
+                let rel = rel.clone();
+                self.self_update = SelfUpdate::Installing(rel.clone(), 0.0);
+                return Task::run(self_update::install(rel), Message::SelfUpdateEvent);
+            }
+            Message::SelfUpdateEvent(e) => match e {
+                self_update::Event::Progress(p) => {
+                    if let SelfUpdate::Installing(_, f) = &mut self.self_update {
+                        *f = p;
+                    }
+                }
+                self_update::Event::Done(r) => {
+                    let version = match &self.self_update {
+                        SelfUpdate::Installing(rel, _) => rel.version.clone(),
+                        _ => String::new(),
+                    };
+                    self.self_update = match r {
+                        Ok(()) => SelfUpdate::Ready(version),
+                        Err(e) => SelfUpdate::Failed(e),
+                    };
+                }
+            },
+            Message::RestartForUpdate => {
+                if self.busy_reason().is_none() {
+                    self_update::restart();
+                }
+            }
+            Message::DismissSelfUpdate => {
+                if !matches!(self.self_update, SelfUpdate::Installing(..) | SelfUpdate::Ready(_)) {
+                    self.self_update = SelfUpdate::Idle;
+                }
+            }
+            Message::OpenReleasePage(url) => {
+                // Only this project's own release pages.
+                if url.starts_with("https://github.com/graindead/truss-launcher/")
+                    && let Err(e) = open::that(&url)
+                {
+                    self.status = Some(Status::Error(format!("Couldn't open the release page: {e}")));
+                }
+            }
             Message::SignIn => {
                 if let Some(h) = self.sign_in_task.take() {
                     h.abort();
@@ -553,7 +651,19 @@ impl App {
             .padding([8, 10])
             .style(style::list_item(self.show_versions))
             .on_press(Message::ShowVersions);
-        let sidebar = container(column![scrollable(list).height(Length::Fill), container(get).padding(6)]).width(290).height(Length::Fill).style(style::panel);
+        let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
+        let about = row![
+            text(format!("Truss Launcher {}", self_update::current_version())).size(11).style(style::muted_text),
+            space().width(Length::Fill),
+            button(text("Check for updates").size(11)).padding([2, 6]).style(style::subtle).on_press_maybe((!checking).then_some(Message::CheckSelfUpdate)),
+        ]
+        .align_y(Alignment::Center)
+        .padding([0, 10]);
+        let sidebar = container(column![scrollable(list).height(Length::Fill), container(get).padding(6), about].padding([0, 0]).spacing(2))
+            .padding(iced::Padding { bottom: 6.0, ..Default::default() })
+            .width(290)
+            .height(Length::Fill)
+            .style(style::panel);
 
         let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
             _ if self.show_versions => self.versions_view(),
@@ -568,7 +678,11 @@ impl App {
         };
         let body = row![sidebar, scrollable(detail).width(Length::Fill).height(Length::Fill)].spacing(16);
 
-        let mut page = column![header, body].spacing(14).padding(18);
+        let mut page = column![header].spacing(14).padding(18);
+        if let Some(banner) = self.self_update_view() {
+            page = page.push(banner);
+        }
+        page = page.push(body);
         if let Some(s) = &self.status {
             page = page.push(match s {
                 Status::Info(m) => text(m).size(12).style(style::muted_text),
@@ -576,6 +690,57 @@ impl App {
             });
         }
         container(page).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    /// The banner about a newer Truss Launcher, when there's something to say.
+    fn self_update_view(&self) -> Option<Element<'_, Message>> {
+        let quiet = |label: &'static str, m: Option<Message>| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(m);
+        let line: Element<'_, Message> = match &self.self_update {
+            SelfUpdate::Idle | SelfUpdate::Checking { manual: false } => return None,
+            SelfUpdate::Checking { manual: true } => hint("Checking for a newer Truss Launcher…"),
+            SelfUpdate::UpToDate => row![
+                text(format!("Truss Launcher {} is up to date.", self_update::current_version())).size(13).style(style::good_text),
+                space().width(Length::Fill),
+                quiet("OK", Some(Message::DismissSelfUpdate)),
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+            SelfUpdate::Failed(e) => row![
+                text(format!("Couldn't update Truss Launcher: {e}")).size(13).style(style::bad_text),
+                space().width(Length::Fill),
+                quiet("OK", Some(Message::DismissSelfUpdate)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            SelfUpdate::Available(rel) => row![
+                text(format!("Truss Launcher {} is out (you have {}).", rel.version, self_update::current_version())).size(13).font(BOLD),
+                space().width(Length::Fill),
+                quiet("What's new", Some(Message::OpenReleasePage(rel.page_url.clone()))),
+                quiet("Later", Some(Message::DismissSelfUpdate)),
+                button(text("Update").size(13)).padding([6, 14]).style(button::primary).on_press(Message::InstallSelfUpdate),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            SelfUpdate::Installing(rel, p) => column![
+                text(format!("Downloading Truss Launcher {}…", rel.version)).size(13),
+                progress_bar(0.0..=1.0, *p).girth(6),
+            ]
+            .spacing(6)
+            .into(),
+            SelfUpdate::Ready(v) => {
+                let busy = self.busy_reason();
+                let mut r = row![text(format!("Truss Launcher {v} is installed. Restart to use it.")).size(13).style(style::good_text), space().width(Length::Fill)]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                if let Some(why) = busy {
+                    r = r.push(text(why).size(12).style(style::muted_text));
+                }
+                r.push(button(text("Restart").size(13)).padding([6, 14]).style(button::primary).on_press_maybe(busy.is_none().then_some(Message::RestartForUpdate))).into()
+            }
+        };
+        Some(container(line).padding([10, 14]).width(Length::Fill).style(style::panel).into())
     }
 
     fn release(&self, tag: &str) -> Option<&releases::Release> {
