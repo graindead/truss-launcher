@@ -393,8 +393,21 @@ mod tests {
         println!("expires set: {}, expired: {}, has name: {}, has id: {}", s.expires.is_some(), s.expired(), s.username.is_some(), s.account_id.is_some());
     }
 
+    /// A reply with signatures and tokens taken out, for reading what the server sent: links
+    /// lose their query string (where signatures go), long or token-like text is replaced by its
+    /// length, and lists show their first two items.
+    fn unsigned(v: &Value) -> Value {
+        match v {
+            Value::String(s) if s.starts_with("http") => Value::String(format!("{} [query removed]", s.split('?').next().unwrap_or(""))),
+            Value::String(s) if s.len() > 120 || s.to_lowercase().contains("token") => Value::String(format!("text({})", s.len())),
+            Value::Array(a) => Value::Array(a.iter().take(2).map(unsigned).chain((a.len() > 2).then(|| Value::String(format!("...{} items", a.len())))).collect()),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), if k.to_lowercase().contains("token") { Value::String("hidden".into()) } else { unsigned(x) })).collect()),
+            x => x.clone(),
+        }
+    }
+
     /// Asks `sign-build-urls` with the saved sign-in and the bodies in `PROBE` (one JSON per
-    /// line), printing errors in full and successful replies as forms only.
+    /// line), printing replies without signatures or tokens (see `unsigned`).
     /// `PROBE='{}' cargo test -- --ignored --nocapture probe_build_urls`
     #[test]
     #[ignore]
@@ -403,15 +416,22 @@ mod tests {
         let bodies = std::env::var("PROBE").unwrap_or_else(|_| "{}".into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            for (method, body) in bodies.lines().filter(|l| !l.trim().is_empty()).flat_map(|b| [("POST", b), ("GET", b)]) {
-                let url = format!("{API}/v2/auth/sign-build-urls");
-                let req = if method == "POST" { HTTP.post(&url) } else { HTTP.get(&url) };
+            for body in bodies.lines().filter(|l| !l.trim().is_empty()) {
                 let body: Value = serde_json::from_str(body).unwrap();
-                let (st, v) = call(req.bearer_auth(&s.session_token).json(&body)).await.unwrap();
-                let out = if st.is_success() { shape(&v) } else { v.to_string() };
-                println!("{method} {body} -> {st}: {out}");
+                let req = HTTP.post(format!("{API}/v2/auth/sign-build-urls")).bearer_auth(&s.session_token).json(&body);
+                let (st, v) = call(req).await.unwrap();
+                println!("POST {body} -> {st}: {}", unsigned(&v));
             }
         });
+    }
+
+    #[test]
+    fn unsigned_hides_signatures() {
+        let v = unsigned(&json!({"url": "https://dl.clonehero.net/a/b.json?sig=SECRET", "sessionToken": "x", "list": [1, 2, 3, 4]}));
+        let t = v.to_string();
+        assert!(!t.contains("SECRET") && !t.contains("\"x\""), "{t}");
+        assert!(t.contains("https://dl.clonehero.net/a/b.json"));
+        assert!(t.contains("...4 items"));
     }
 
     #[test]

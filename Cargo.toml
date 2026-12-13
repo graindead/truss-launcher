@@ -26,6 +26,12 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 # Comparing an install's files with an update's (zips store each file's CRC-32).
 crc32fast = "1"
+# Older Clone Hero versions on GitHub are .7z rather than .zip.
+sevenz-rust2 = { version = "0.25", default-features = false }
+# ...and the oldest are .rar (same crate as Truss).
+unrar = "0.5.8"
+# Big files from Clone Hero's own download server are zstd-compressed (official.rs).
+zstd = "0.13"
 # The app icon recoloured to the theme (icon_paint.rs).
 image = { version = "0.25", default-features = false, features = ["png"] }
 
@@ -33,7 +39,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Keeps the Clone Hero session encrypted for this Windows user only.
 windows-dpapi = "0.2"
 # Pointing taskbar pins and shortcuts at the theme's icon (taskbar_icon.rs).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm"] }
 
 [profile.release]
 opt-level = 3

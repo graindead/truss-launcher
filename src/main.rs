@@ -3,15 +3,19 @@
 
 mod account;
 mod files;
+mod official;
 mod icon_paint;
+mod installer;
 mod installs;
 mod releases;
 mod self_update;
 mod style;
 mod taskbar_icon;
 mod themes;
+mod title_bar;
 mod truss_themes;
 mod update;
+mod window_frame;
 
 use files::Event;
 use iced::widget::{Column, button, column, container, progress_bar, row, scrollable, space, text, text_input};
@@ -28,8 +32,12 @@ pub fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title("Truss Launcher")
         .theme(App::theme)
+        .subscription(App::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1000.0, 680.0),
+            min_size: Some(iced::Size::new(760.0, 480.0)),
+            // Truss Launcher draws its own title bar (title_bar.rs), like Truss.
+            decorations: false,
             icon: app_icon(&theme).or_else(|| iced::window::icon::from_file_data(icon_paint::BASE_PNG, None).ok()),
             ..Default::default()
         })
@@ -64,6 +72,24 @@ fn pin_icon_task(theme: &Theme) -> Task<Message> {
     let i = themes::all().iter().position(|t| t.to_string() == name).unwrap_or(0);
     let id = (i > 0).then(|| themes::ICON_ID_BASE + i as u16);
     Task::perform(async move { tokio::task::spawn_blocking(move || taskbar_icon::apply(id)).await }, |_| Message::Nothing)
+}
+
+/// Rounds the window's corners and drops its border line (Windows 11), in the theme's colours.
+/// Applied again shortly after, in case the window wasn't fully set up the first time.
+fn frame_task(theme: &Theme) -> Task<Message> {
+    let p = theme.palette();
+    let rgb = |c: iced::Color| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+    let (bg, text) = (rgb(p.background), rgb(p.text));
+    let at = move |delay_ms: u64| {
+        Task::perform(tokio::time::sleep(std::time::Duration::from_millis(delay_ms)), |_| ())
+            .then(|_| iced::window::oldest())
+            .and_then(iced::window::raw_id::<Message>)
+            .map(move |hwnd| {
+                window_frame::apply(hwnd, bg, text);
+                Message::Nothing
+            })
+    };
+    Task::batch([at(0), at(500)])
 }
 
 /// What the main area shows.
@@ -123,6 +149,9 @@ struct App {
     truss_themes: Vec<Theme>,
     /// The window icon in the current theme's colours, for the Settings preview.
     icon_preview: Option<iced::widget::image::Handle>,
+    title_bar: title_bar::TitleBar,
+    /// The Download tab lists PTB versions rather than stable ones.
+    show_ptb: bool,
     /// The release whose notes are open, by tag.
     notes_open: Option<String>,
     /// Installs in progress or finished, by release tag.
@@ -160,8 +189,13 @@ enum Message {
     /// Whether the game loaded the account after Play (`None`: couldn't tell).
     GameSignedIn(Option<bool>),
     Nothing,
+    ShowInstalls,
     ShowVersions,
     ShowSettings,
+    /// The Download tab: PTB versions (true) or stable ones.
+    ShowPtb(bool),
+    TitleBar(title_bar::Msg),
+    WindowResized,
     ThemePicked(String),
     LoadCatalog,
     CatalogLoaded(Result<releases::Catalog, String>),
@@ -221,7 +255,9 @@ impl App {
             page: Page::Install,
             truss_themes: truss_themes::load(),
             icon_preview: None,
+            title_bar: title_bar::TitleBar::new(None),
             notes_open: None,
+            show_ptb: false,
             downloads: HashMap::new(),
             updates: HashMap::new(),
             self_update: SelfUpdate::Checking { manual: false },
@@ -229,6 +265,7 @@ impl App {
         self_update::cleanup_old();
         app.theme = theme_by_name(app.store.theme.as_deref(), &app.truss_themes);
         app.icon_preview = icon_handle(&app.theme);
+        app.title_bar.set_icon(app_icon_rgba(&app.theme));
         app.reload();
         if app.session.as_ref().is_some_and(account::Session::expired) {
             app.session = None;
@@ -243,11 +280,33 @@ impl App {
         let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
         let me = Task::perform(self_update::check(), Message::SelfUpdateChecked);
         let pins = pin_icon_task(&app.theme);
-        (app, Task::batch([check, catalog, me, pins]))
+        let frame = frame_task(&app.theme);
+        (app, Task::batch([check, catalog, me, pins, frame]))
     }
 
     fn theme(&self) -> Theme {
         self.theme.clone()
+    }
+
+    fn subscription(&self) -> iced::Subscription<Message> {
+        iced::event::listen_with(|e, _, _| match e {
+            iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::WindowResized),
+            _ => None,
+        })
+    }
+
+    /// The page tabs in the title bar.
+    fn tabs(&self) -> Element<'_, Message> {
+        let tab = |label: &'static str, page: Page, m: Message| -> Element<'_, Message> {
+            container(style::tab(label, self.page == page, 13, m)).center_y(Length::Fill).padding([0, 6]).into()
+        };
+        row![
+            tab("Installs", Page::Install, Message::ShowInstalls),
+            tab("Download", Page::Versions, Message::ShowVersions),
+            tab("Settings", Page::Settings, Message::ShowSettings),
+        ]
+        .height(Length::Fill)
+        .into()
     }
 
     fn reload(&mut self) {
@@ -422,8 +481,12 @@ impl App {
                 };
             }
             Message::Nothing => {}
+            Message::ShowInstalls => self.page = Page::Install,
             Message::ShowVersions => self.page = Page::Versions,
+            Message::TitleBar(m) => return self.title_bar.update(m),
+            Message::WindowResized => return title_bar::TitleBar::check_maximized().map(Message::TitleBar),
             Message::ShowSettings => self.page = Page::Settings,
+            Message::ShowPtb(ptb) => self.show_ptb = ptb,
             Message::ThemePicked(name) => {
                 let theme = theme_by_name(Some(&name), &self.truss_themes);
                 if theme.to_string() != name {
@@ -432,13 +495,15 @@ impl App {
                 self.store.theme = (name != themes::rust_theme().to_string()).then_some(name);
                 self.save();
                 self.icon_preview = icon_handle(&theme);
+                self.title_bar.set_icon(app_icon_rgba(&theme));
                 let icon = match app_icon(&theme) {
                     Some(icon) => iced::window::oldest().and_then(move |id| iced::window::set_icon(id, icon.clone())),
                     None => Task::none(),
                 };
                 let pins = pin_icon_task(&theme);
+                let frame = frame_task(&theme);
                 self.theme = theme;
-                return Task::batch([icon, pins]);
+                return Task::batch([icon, pins, frame]);
             }
             Message::LoadCatalog => {
                 self.catalog = None;
@@ -471,6 +536,12 @@ impl App {
                 let finished = matches!(e, releases::Event::Installed(_) | releases::Event::Failed(_));
                 if let releases::Event::Installed(dest) = &e {
                     let k = installs::key(dest);
+                    // Remembered for old builds that don't record their own version.
+                    if let Some((v, ptb)) = self.release(&tag).map(|r| (r.version.clone(), r.ptb)) {
+                        let p = self.store.prefs(&k);
+                        p.installed_version = Some(v);
+                        p.installed_channel = Some(if ptb { "ptb" } else { "stable" }.into());
+                    }
                     self.store.hidden.retain(|h| *h != k);
                     if !self.store.added.iter().any(|d| installs::key(d) == k) {
                         self.store.added.push(dest.clone());
@@ -701,67 +772,61 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let mut header = row![text("Truss Launcher").size(20).font(BOLD), space().width(Length::Fill)].spacing(8).align_y(Alignment::Center);
-        header = header.push(self.account_view());
-        header = header.push(small("Refresh", Some(Message::Refresh)));
-        header = header.push(small("Add install…", Some(Message::AddInstall)));
+        // Right of the tabs: who's signed in, and Play for the default install.
+        let mut actions = row![self.account_view()].spacing(10).align_y(Alignment::Center);
         if let Some(d) = self.store.default.as_deref().and_then(|k| self.find(k)).filter(|i| i.exists) {
             let label = format!("Play {}", d.version.as_deref().unwrap_or("default"));
-            header = header.push(
-                button(text(label).size(13).font(BOLD))
-                    .padding([6, 16])
+            actions = actions.push(
+                button(text(label).size(12).font(BOLD))
+                    .padding([5, 14])
                     .style(button::primary)
                     .on_press_maybe(self.running.is_none().then(|| Message::Play(d.key.clone()))),
             );
         }
 
-        let list = Column::with_children(self.installs.iter().map(|i| self.list_row(i))).spacing(4).padding(6);
-        let get = button(column![text("Download a version…").size(14).font(BOLD), text("From Clone Hero's GitHub").size(12).style(style::muted_text)].spacing(3))
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(style::list_item(self.page == Page::Versions))
-            .on_press(Message::ShowVersions);
-        let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
-        let about = row![
-            text(format!("Truss Launcher {}", self_update::current_version())).size(11).style(style::muted_text),
-            space().width(Length::Fill),
-            button(text("Check for updates").size(11)).padding([2, 6]).style(style::subtle).on_press_maybe((!checking).then_some(Message::CheckSelfUpdate)),
-        ]
-        .align_y(Alignment::Center)
-        .padding([0, 10]);
-        let settings = button(text("Settings").size(14).font(BOLD)).width(Length::Fill).padding([8, 10]).style(style::list_item(self.page == Page::Settings)).on_press(Message::ShowSettings);
-        let sidebar = container(column![scrollable(list).height(Length::Fill), container(column![get, settings].spacing(4)).padding(6), about].padding([0, 0]).spacing(2))
-            .padding(iced::Padding { bottom: 6.0, ..Default::default() })
-            .width(290)
-            .height(Length::Fill)
-            .style(style::panel);
-
-        let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
-            _ if self.page == Page::Versions => self.versions_view(),
-            _ if self.page == Page::Settings => self.settings_view(),
-            Some(i) => self.detail(i),
-            None => column![
-                text("No Clone Hero installs found").size(16).font(BOLD),
-                hint("Add one with Add install…, or install the game with the official launcher."),
-            ]
-            .spacing(6)
-            .padding(20)
-            .into(),
+        let content: Element<'_, Message> = match self.page {
+            Page::Versions => pane(self.versions_view()),
+            Page::Settings => pane(self.settings_view()),
+            Page::Install => {
+                let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
+                let list_head = row![
+                    text("Installs").size(12).font(BOLD).style(style::muted_text),
+                    space().width(Length::Fill),
+                    quiet("Refresh", Message::Refresh),
+                    quiet("Add…", Message::AddInstall),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center)
+                .padding(iced::Padding { top: 4.0, right: 4.0, bottom: 0.0, left: 12.0 });
+                let list = Column::with_children(self.installs.iter().map(|i| self.list_row(i))).spacing(4).padding(iced::Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 });
+                let sidebar = container(column![list_head, scrollable(list).height(Length::Fill)].spacing(4)).width(280).height(Length::Fill).style(style::panel);
+                let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
+                    Some(i) => self.detail(i),
+                    None => column![
+                        text("No Clone Hero installs found").size(16).font(BOLD),
+                        hint("Add one with Add…, download one from the Download tab, or install the game with the official launcher."),
+                    ]
+                    .spacing(6)
+                    .into(),
+                };
+                row![sidebar, pane(detail)].spacing(20).into()
+            }
         };
-        let body = row![sidebar, scrollable(detail).width(Length::Fill).height(Length::Fill)].spacing(16);
 
-        let mut page = column![header].spacing(14).padding(18);
+        let mut page = column![].spacing(12).padding(iced::Padding { top: 8.0, right: 16.0, bottom: 16.0, left: 16.0 });
         if let Some(banner) = self.self_update_view() {
             page = page.push(banner);
         }
-        page = page.push(body);
+        page = page.push(content);
         if let Some(s) = &self.status {
             page = page.push(match s {
                 Status::Info(m) => text(m).size(12).style(style::muted_text),
                 Status::Error(m) => text(m).size(12).style(style::bad_text),
             });
         }
-        container(page).width(Length::Fill).height(Length::Fill).into()
+        let page = container(page).width(Length::Fill).height(Length::Fill);
+        let window = column![self.title_bar.view(self.tabs(), actions.into(), Message::TitleBar), page].into();
+        self.title_bar.frame(window, Message::TitleBar)
     }
 
     /// The banner about a newer Truss Launcher, when there's something to say.
@@ -847,20 +912,6 @@ impl App {
             theme_col = theme_col.push(hint("Themes made in Truss's Tools > Themes use their six main colours here; their icon on the taskbar stays the main one."));
         }
 
-        let normal = self.store.install_normal;
-        let pick = |label: &'static str, chosen: bool, m: Message| button(text(label).size(13)).padding([5, 12]).style(style::choice(chosen)).on_press(m);
-        let installs = column![
-            row![
-                text("New installs").size(13),
-                pick("Portable", !normal, Message::SetInstallNormal(false)),
-                pick("Normal", normal, Message::SetInstallNormal(true)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            hint("How versions from Download a version… are installed. You can still change it there each time."),
-        ]
-        .spacing(6);
-
         let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
         let about = column![
             row![
@@ -876,7 +927,6 @@ impl App {
         column![
             text("Settings").size(22).font(BOLD),
             section("Appearance", theme_col),
-            section("Installing versions", installs),
             section("Truss Launcher", about),
         ]
         .spacing(16)
@@ -923,25 +973,47 @@ impl App {
             .spacing(6),
         );
 
+        let ptb = self.show_ptb;
+        col = col.push(
+            column![
+                row![
+                    text("Channel").size(13),
+                    pick("Stable", !ptb, Message::ShowPtb(false)),
+                    pick("PTB", ptb, Message::ShowPtb(true)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                hint(if ptb {
+                    "PTB: Public Test Builds, newer versions being tested before they're stable. Expect bugs."
+                } else {
+                    "Stable: the main releases."
+                }),
+            ]
+            .spacing(6),
+        );
+
         let catalog = match &self.catalog {
             None => return col.push(hint("Loading the list from GitHub…")).into(),
             Some(Err(e)) => return col.push(text(e.clone()).size(13).style(style::bad_text)).into(),
             Some(Ok(c)) => c,
         };
-        for (v, date) in &catalog.launcher_only {
-            col = col.push(text(format!("{v} ({date}) is out, but not on GitHub yet: get it with the official launcher for now.")).size(13).style(style::warn_text));
-        }
-        let have: Vec<&str> = self.installs.iter().filter_map(|i| i.version.as_deref()).collect();
+        // Installed versions, with and without their tag ("1.0.0.4080" and "1.0.0.4080-patch").
+        let have: Vec<String> = self.installs.iter().filter_map(|i| i.version.clone()).chain(self.installs.iter().filter_map(|i| Some(format!("{}-{}", i.version.as_deref()?, i.tag.as_deref()?)))).collect();
         let mut skipped = 0;
-        for r in &catalog.releases {
+        let mut shown = 0;
+        for r in catalog.releases.iter().filter(|r| r.ptb == ptb) {
             let Some(asset) = &r.asset else {
                 skipped += 1;
                 continue;
             };
-            col = col.push(self.release_row(r, asset, have.contains(&r.version.as_str())));
+            col = col.push(self.release_row(r, asset, have.contains(&r.version)));
+            shown += 1;
+        }
+        if shown == 0 {
+            col = col.push(hint(if ptb { "No PTB versions to download right now." } else { "No stable versions to download right now." }));
         }
         if skipped > 0 {
-            col = col.push(hint(format!("{skipped} older versions are installers or 7z archives rather than zips, so they aren't listed.")));
+            col = col.push(hint(format!("{skipped} older versions are installers rather than archives, so they aren't listed.")));
         }
         col.into()
     }
@@ -964,9 +1036,27 @@ impl App {
             let open = self.notes_open.as_deref() == Some(r.tag.as_str());
             top = top.push(button(text(if open { "Hide notes" } else { "Notes" }).size(12)).padding([4, 8]).style(style::subtle).on_press(Message::ToggleNotes(r.tag.clone())));
         }
-        top = top.push(text(format!("{} MB", asset.size / (1 << 20))).size(12).style(style::muted_text));
+        let size = match asset.kind {
+            releases::Kind::Zip => format!("{} MB", asset.size / (1 << 20)),
+            releases::Kind::Official => "official launcher only for now".into(),
+            releases::Kind::Installer => format!("{} MB · installer", asset.size / (1 << 20)),
+            k => format!("{} MB · {}", asset.size / (1 << 20), k.ext()),
+        };
+        if asset.sha256.is_none() && asset.kind != releases::Kind::Official {
+            top = top.push(
+                iced::widget::tooltip(
+                    text("unchecked").size(12).style(style::warn_text),
+                    container(text("GitHub has no checksum for this file, so the download can't be checked before it's unpacked.").size(11)).padding([4, 8]).max_width(280).style(style::popup),
+                    iced::widget::tooltip::Position::Bottom,
+                ),
+            );
+        }
+        top = top.push(text(size).size(12).style(style::muted_text));
         top = top.push(if busy {
             small("Cancel", Some(Message::CancelInstall(r.tag.clone())))
+        } else if asset.kind == releases::Kind::Official {
+            // Where Clone Hero's server keeps the files isn't known yet (official.rs).
+            button(text("Install…").size(13)).padding([6, 12]).style(button::primary).into()
         } else {
             button(text("Install…").size(13)).padding([6, 12]).style(button::primary).on_press(Message::InstallVersion(r.tag.clone())).into()
         });
@@ -974,11 +1064,20 @@ impl App {
         let mut c = column![top].spacing(8);
         if let Some(d) = download {
             c = c.push(match &d.state {
+                releases::Event::Downloading(done, total) if asset.kind == releases::Kind::Official => {
+                    let mb = |b: u64| b / (1 << 20);
+                    progress_mb(format!("Downloading and checking each file… {} of {} MB", mb(*done), mb(*total)), *done, *total)
+                }
                 releases::Event::Downloading(done, total) => {
                     let mb = |b: u64| b / (1 << 20);
                     progress_mb(format!("Downloading… {} of {} MB", mb(*done), mb(*total)), *done, *total)
                 }
+                releases::Event::Checking if asset.sha256.is_none() => hint("GitHub has no checksum for this one, so it can't be checked…"),
                 releases::Event::Checking => hint("Checking the download against GitHub's checksum…"),
+                releases::Event::RunningInstaller => hint("Running Clone Hero's installer in the background (no admin needed)…"),
+                releases::Event::Unpacking(done, total) if asset.kind == releases::Kind::Installer => {
+                    progress(format!("Copying and checking against Clone Hero's file list… {done} of {total} files"), *done, *total)
+                }
                 releases::Event::Unpacking(done, total) => progress(format!("Unpacking… {done} of {total} files"), *done, *total),
                 releases::Event::Installed(dest) => text(format!("Installed in {} ✓ It's in your list.", dest.display())).size(13).style(style::good_text).into(),
                 releases::Event::Failed(e) => text(e.clone()).size(13).style(style::bad_text).into(),
@@ -1005,7 +1104,7 @@ impl App {
                     waiting,
                     container(text(if shape.is_empty() { "Waiting for Clone Hero's reply".to_string() } else { format!("Status: {shape}") }).size(11))
                         .padding([4, 8])
-                        .style(style::panel),
+                        .style(style::popup),
                     iced::widget::tooltip::Position::Bottom,
                 );
                 row![waiting, quiet("Open link again", Message::OpenSignInLink), quiet("Cancel", Message::CancelSignIn)]
@@ -1161,7 +1260,7 @@ impl App {
         let to = newer.version.as_str();
         let cancel = || small("Cancel", Some(Message::CancelUpdate(k.clone())));
         match self.updates.get(k).map(|u| &u.state) {
-            None | Some(releases::Event::Installed(_) | releases::Event::Updated | releases::Event::Unpacking(..)) => {
+            None | Some(releases::Event::Installed(_) | releases::Event::Updated | releases::Event::Unpacking(..) | releases::Event::RunningInstaller) => {
                 let mut c = column![
                     row![
                         text(format!("Clone Hero {to} is out.")).size(13).style(style::accent_text),
@@ -1331,10 +1430,11 @@ fn theme_swatch<'a>(t: Theme, current: &str) -> Element<'a, Message> {
         ..Default::default()
     });
     let face = container(
-        row![dot(p.primary), dot(p.text), text(name.clone()).size(12).color(p.text)].spacing(6).align_y(Alignment::Center),
+        row![dot(p.primary), dot(p.text), text(name.clone()).size(12).color(p.text).wrapping(iced::widget::text::Wrapping::None)].spacing(6).align_y(Alignment::Center),
     )
     .padding([6, 10])
-    .width(150)
+    .width(172)
+    .clip(true)
     .style(move |_: &Theme| container::Style {
         background: Some(p.background.into()),
         border: iced::Border { color: if chosen { p.primary } else { iced::Color { a: 0.25, ..p.text } }, width: if chosen { 2.0 } else { 1.0 }, radius: 6.0.into() },
@@ -1353,6 +1453,16 @@ fn hint<'a>(s: impl Into<String>) -> Element<'a, Message> {
 
 fn stat<'a>(label: &'a str, value: String) -> Element<'a, Message> {
     column![text(label).size(12).style(style::muted_text), text(value).size(17).font(BOLD)].spacing(2).into()
+}
+
+/// A page's scrolling area: a slim scroll bar kept clear of the content, so nothing touches it.
+fn pane<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    scrollable(container(content).padding(iced::Padding { bottom: 8.0, ..Default::default() }))
+        .direction(Direction::Vertical(Scrollbar::new().width(6).scroller_width(6).spacing(12)))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn section<'a>(title: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {

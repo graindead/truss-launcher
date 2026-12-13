@@ -85,6 +85,9 @@ pub fn prepare(tag: String, asset: releases::Asset, dir: PathBuf, from: Option<S
 }
 
 async fn run_prepare(tag: &str, asset: &releases::Asset, dir: PathBuf, from: Option<String>, to: String, tx: &mut futures::channel::mpsc::Sender<Event>) -> Result<Plan, String> {
+    if asset.kind != releases::Kind::Zip {
+        return Err("Only versions that come as a zip can update an install in place.".into());
+    }
     let zip = releases::fetch_zip(tag, asset, tx).await?;
     let progress = tx.clone();
     tokio::task::spawn_blocking(move || compare(zip, dir, from, to, &progress)).await.map_err(|e| e.to_string())?

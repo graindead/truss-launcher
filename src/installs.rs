@@ -138,6 +138,10 @@ pub struct Prefs {
     /// Seconds played through Truss Launcher.
     pub playtime: u64,
     pub last_played: Option<String>,
+    /// The version Truss Launcher installed here, for old builds that don't say (no version.json).
+    pub installed_version: Option<String>,
+    /// That version's channel ("stable" or "ptb").
+    pub installed_channel: Option<String>,
 }
 
 fn store_path() -> Option<PathBuf> {
@@ -268,6 +272,14 @@ pub fn discover(store: &Store) -> Vec<Install> {
 
     let mut out: Vec<Install> = found.into_values().filter(|i| !store.hidden.contains(&i.key)).collect();
     for i in &mut out {
+        if let Some(p) = store.installs.get(&i.key) {
+            if i.version.is_none() {
+                i.version = p.installed_version.clone();
+            }
+            if i.channel.is_none() {
+                i.channel = p.installed_channel.clone();
+            }
+        }
         if i.manifest.is_none() {
             i.manifest = i.version.as_deref().and_then(find_manifest);
         }

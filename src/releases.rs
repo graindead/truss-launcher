@@ -2,7 +2,14 @@
 //! (github.com/clonehero-game/releases), and installing one into a folder of its own.
 //!
 //! Windows builds there are zips (`CloneHero-Win-x64.zip`, earlier `CloneHero-Win64-Standalone.zip`)
-//! holding one folder ("Windows - Standalone") with the game in it. GitHub gives each file's
+//! holding one folder ("Windows - Standalone") with the game in it; older ones are 7z
+//! (`CloneHero-win64.7z`) and the oldest .rar (`CloneHero-win64.rar`), unpacked the same way.
+//! Installers (.exe) aren't offered. A few of the oldest .rar files have no checksum on GitHub;
+//! those are listed as unchecked.
+//!
+//! Versions the official launcher offers (`dl.clonehero.net/versions.json`) that GitHub has no
+//! archive for, such as 1.0.0.4080, 1.0.0.4080-patch and new ones before they reach GitHub, are
+//! installed file by file from Clone Hero's own server instead (official.rs). GitHub gives each file's
 //! SHA-256, which every download is checked against before anything is unpacked. The newest
 //! build sometimes reaches the official launcher before GitHub; `dl.clonehero.net/versions.json`
 //! (public) lists those, so they can be shown as not downloadable here yet.
@@ -41,16 +48,44 @@ pub struct Release {
     pub ptb: bool,
     pub date: String,
     pub notes: String,
-    /// The Windows zip, if this release has one.
+    /// The Windows zip or 7z, if this release has one.
     pub asset: Option<Asset>,
+}
+
+/// What kind of archive a download is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Zip,
+    SevenZ,
+    Rar,
+    /// From Clone Hero's own server, file by file (official.rs); `Asset::url` is the version.
+    Official,
+    /// The game's Inno Setup installer from GitHub, run without admin into a hidden folder and
+    /// copied out (installer.rs); checked against `Asset::manifest`.
+    Installer,
+}
+
+impl Kind {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Kind::Zip => "zip",
+            Kind::SevenZ => "7z",
+            Kind::Rar => "rar",
+            Kind::Official => "",
+            Kind::Installer => "exe",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Asset {
+    pub kind: Kind,
     pub url: String,
     pub size: u64,
     /// Lowercase hex, from GitHub's `digest`.
     pub sha256: Option<String>,
+    /// For installers: the version whose official manifest the result is checked against.
+    pub manifest: Option<String>,
 }
 
 /// What there is to download, and which official versions aren't on GitHub yet.
@@ -58,14 +93,12 @@ pub struct Asset {
 pub struct Catalog {
     /// Newest first.
     pub releases: Vec<Release>,
-    /// Stable and PTB versions the official launcher has that GitHub doesn't (yet).
-    pub launcher_only: Vec<(String, String)>,
 }
 
 impl Catalog {
-    /// The newest downloadable version of a channel.
+    /// The newest version of a channel that an install can be updated to in place (a zip).
     pub fn newest(&self, ptb: bool) -> Option<&Release> {
-        self.releases.iter().filter(|r| r.ptb == ptb && r.asset.is_some()).max_by_key(|r| crate::installs::version_order(&Some(r.version.clone())))
+        self.releases.iter().filter(|r| r.ptb == ptb && r.asset.as_ref().is_some_and(|a| a.kind == Kind::Zip)).max_by_key(|r| crate::installs::version_order(&Some(r.version.clone())))
     }
 }
 
@@ -99,16 +132,34 @@ fn parse_tag(tag: &str) -> Option<(String, String)> {
     (parts.len() >= 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))).then(|| (v.to_string(), suffix.to_lowercase()))
 }
 
-/// The Windows 64-bit game zip among a release's files.
-fn windows_zip(assets: &[GhAsset]) -> Option<&GhAsset> {
+/// A version's numbers for sorting ("1.0.0.4080-patch" sorts with 1.0.0.4080).
+fn number(v: &str) -> Vec<u64> {
+    crate::installs::version_order(&Some(v.split('-').next().unwrap_or(v).to_string()))
+}
+
+/// The Windows 64-bit game installer among a release's files (`CloneHero-win64.exe`).
+fn windows_installer(assets: &[GhAsset]) -> Option<&GhAsset> {
     assets.iter().find(|a| {
         let n = a.name.to_lowercase();
-        n.ends_with(".zip") && (n.contains("win-x64") || n.contains("win64")) && !n.contains("server")
+        n.ends_with(".exe") && n.contains("win64") && !n.contains("server") && !n.contains("launcher")
     })
+}
+
+/// The Windows 64-bit game archive among a release's files: the zip, else the 7z, else the rar.
+fn windows_archive(assets: &[GhAsset]) -> Option<(&GhAsset, Kind)> {
+    let find = |ext: &str| {
+        assets.iter().find(|a| {
+            let n = a.name.to_lowercase();
+            n.ends_with(ext) && (n.contains("win-x64") || n.contains("win64")) && !n.contains("server")
+        })
+    };
+    find(".zip").map(|a| (a, Kind::Zip)).or_else(|| find(".7z").map(|a| (a, Kind::SevenZ))).or_else(|| find(".rar").map(|a| (a, Kind::Rar)))
 }
 
 pub async fn catalog() -> Result<Catalog, String> {
     let mut releases = Vec::new();
+    // GitHub's Windows installers (for versions with no archive there): (version, PTB, installer).
+    let mut installers: Vec<(String, bool, Asset)> = Vec::new();
     for page in 1..=3 {
         let r = API
             .get(GITHUB)
@@ -124,14 +175,28 @@ pub async fn catalog() -> Result<Catalog, String> {
         let done = list.len() < 100;
         for g in list {
             let Some((version, suffix)) = parse_tag(&g.tag_name) else { continue };
-            let asset = windows_zip(&g.assets).map(|a| Asset {
+            let asset = windows_archive(&g.assets).map(|(a, kind)| Asset {
+                kind,
                 url: a.browser_download_url.clone(),
                 size: a.size,
                 sha256: a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
+                manifest: None,
             });
+            let ptb = g.prerelease || suffix.contains("ptb");
+            if asset.is_none()
+                && let Some(a) = windows_installer(&g.assets)
+            {
+                installers.push((version.clone(), ptb, Asset {
+                    kind: Kind::Installer,
+                    url: a.browser_download_url.clone(),
+                    size: a.size,
+                    sha256: a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
+                    manifest: None,
+                }));
+            }
             releases.push(Release {
                 version,
-                ptb: g.prerelease || suffix.contains("ptb"),
+                ptb,
                 tag: g.tag_name,
                 date: g.published_at.unwrap_or_default().get(..10).unwrap_or("").to_string(),
                 notes: g.body.unwrap_or_default().replace("\r\n", "\n").trim().to_string(),
@@ -142,30 +207,46 @@ pub async fn catalog() -> Result<Catalog, String> {
             break;
         }
     }
-    releases.sort_by(|a, b| crate::installs::version_order(&Some(b.version.clone())).cmp(&crate::installs::version_order(&Some(a.version.clone()))));
 
-    // Official versions GitHub lacks: shown so it's clear why the newest may be missing.
-    let mut launcher_only = Vec::new();
+    // Public versions the official launcher offers that GitHub has no archive for. If GitHub has
+    // that version's installer, it's run without admin and the result checked against the
+    // version's official manifest (1.0.0.4080 and 4080-patch: GitHub's installer is the patched
+    // build); otherwise it would come from Clone Hero's own server. Nightly builds are internal.
     if let Ok(r) = API.get(VERSIONS).send().await
         && let Ok(v) = r.json::<serde_json::Value>().await
     {
         for (channel, ptb) in [("stable", false), ("ptb", true)] {
             for e in v.get(channel).and_then(|x| x.as_array()).into_iter().flatten() {
-                let (Some(ver), date) = (e.get("version").and_then(|x| x.as_str()), e.get("date").and_then(|x| x.as_str()).unwrap_or("")) else { continue };
-                if e.get("disabled").and_then(|x| x.as_bool()) == Some(true) {
+                let Some(full) = e.get("version").and_then(|x| x.as_str()).map(|s| s.trim().trim_start_matches(['v', 'V']).to_string()) else { continue };
+                let win64 = e.get("platforms").and_then(|p| p.as_array()).is_some_and(|p| p.iter().any(|x| x.as_str() == Some("win64")));
+                if !win64 || e.get("disabled").and_then(|x| x.as_bool()) == Some(true) {
                     continue;
                 }
-                let Some((num, _)) = parse_tag(ver) else { continue };
-                let have = releases.iter().any(|r| r.version == num && r.ptb == ptb);
-                // Only ones newer than GitHub's newest of the channel: older gaps are history.
-                let newer = releases.iter().filter(|r| r.ptb == ptb).all(|r| crate::installs::version_order(&Some(num.clone())) > crate::installs::version_order(&Some(r.version.clone())));
-                if !have && newer {
-                    launcher_only.push((num, date.to_string()));
+                let Some((num, suffix)) = parse_tag(&full) else { continue };
+                // "-patch" and the like are builds of their own; "-ptb" is just the channel.
+                let special = !suffix.is_empty() && suffix != "ptb";
+                let route = match installers.iter().find(|(v, p, _)| *v == num && *p == ptb) {
+                    Some((_, _, a)) => Asset { manifest: Some(full.clone()), ..a.clone() },
+                    None => Asset { kind: Kind::Official, url: full.clone(), size: 0, sha256: None, manifest: None },
+                };
+                let official = Some(route);
+                match releases.iter_mut().find(|r| !special && r.version == num && r.ptb == ptb) {
+                    Some(r) if r.asset.is_some() => {} // GitHub has it
+                    Some(r) => r.asset = official,
+                    None => releases.push(Release {
+                        version: if special { full.clone() } else { num },
+                        tag: format!("official-{full}"),
+                        ptb,
+                        date: e.get("date").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        notes: e.get("patchNotes").and_then(|x| x.as_str()).unwrap_or("").replace("\r\n", "\n").trim().to_string(),
+                        asset: official,
+                    }),
                 }
             }
         }
     }
-    Ok(Catalog { releases, launcher_only })
+    releases.sort_by(|a, b| number(&b.version).cmp(&number(&a.version)).then_with(|| b.version.cmp(&a.version)));
+    Ok(Catalog { releases })
 }
 
 // ---- Installing ----
@@ -175,6 +256,8 @@ pub enum Event {
     Downloading(u64, u64),
     Checking,
     Unpacking(usize, usize),
+    /// Running the game's own installer (hidden, no admin).
+    RunningInstaller,
     Installed(PathBuf),
     /// Updating: comparing the zip with the install, files done of how many.
     Comparing(usize, usize),
@@ -203,6 +286,12 @@ pub fn install(tag: String, asset: Asset, dest: PathBuf, portable: bool) -> impl
 }
 
 async fn run_install(tag: &str, asset: &Asset, dest: &Path, portable: bool, tx: &mut futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
+    if asset.kind == Kind::Official {
+        return crate::official::install(&asset.url, dest, portable, tx).await;
+    }
+    if asset.kind == Kind::Installer {
+        return crate::installer::install(tag, asset, dest, portable, tx).await;
+    }
     if std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some()) {
         return Err("Pick an empty folder (or a new one) to install into".into());
     }
@@ -220,14 +309,15 @@ async fn run_install(tag: &str, asset: &Asset, dest: &Path, portable: bool, tx: 
     Ok(())
 }
 
-/// Downloads a release's zip into the cache (resuming a partial one) and checks it against
+/// Downloads a release's archive into the cache (resuming a partial one) and checks it against
 /// GitHub's SHA-256. Returns where it is.
 pub async fn fetch_zip(tag: &str, asset: &Asset, tx: &mut futures::channel::mpsc::Sender<Event>) -> Result<PathBuf, String> {
     let dir = downloads_dir().ok_or("No folder to download into")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the download folder: {e}"))?;
     let safe_tag: String = tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    let zip_path = dir.join(format!("{safe_tag}.zip"));
-    let part = dir.join(format!("{safe_tag}.zip.part"));
+    let ext = asset.kind.ext();
+    let zip_path = dir.join(format!("{safe_tag}.{ext}"));
+    let part = dir.join(format!("{safe_tag}.{ext}.part"));
 
     if !zip_path.is_file() {
         download(asset, &part, tx).await?;
@@ -317,7 +407,144 @@ pub fn common_root<R: Read + Seek>(z: &zip::ZipArchive<R>) -> Option<String> {
     root.map(|r| format!("{r}/"))
 }
 
-fn unpack(zip_path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
+/// Unpacks a downloaded zip, 7z or rar (by its extension) into `dest`, without its top folder.
+fn unpack(path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("7z") => unpack_7z(path, dest, progress),
+        Some("rar") => unpack_rar(path, dest, progress),
+        _ => unpack_zip(path, dest, progress),
+    }
+}
+
+fn unpack_rar(path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
+    let send = |e: Event| {
+        let _ = futures::executor::block_on(progress.clone().send(e));
+    };
+    let bad = |e: unrar::error::UnrarError| format!("Couldn't unpack the rar: {e}");
+    // First a listing: every path is checked before anything is written.
+    let mut names = Vec::new();
+    for h in unrar::Archive::new(path).open_for_listing().map_err(|e| format!("The download isn't a readable rar: {e}"))? {
+        let h = h.map_err(bad)?;
+        let name = h.filename.to_string_lossy().into_owned();
+        if safe_rel(&name).is_none() {
+            return Err(format!("The rar has an unsafe path: {name}"));
+        }
+        names.push((name, h.is_file()));
+    }
+    let root = shared_folder(names.iter().filter(|n| n.1).map(|n| n.0.as_str()));
+    let total = names.iter().filter(|n| n.1).count();
+    std::fs::create_dir_all(dest).map_err(|e| format!("Couldn't make {}: {e}", dest.display()))?;
+
+    let mut archive = unrar::Archive::new(path).open_for_processing().map_err(|e| format!("The download isn't a readable rar: {e}"))?;
+    let mut done = 0;
+    while let Some(header) = archive.read_header().map_err(bad)? {
+        let (is_file, name) = (header.entry().is_file(), header.entry().filename.to_string_lossy().into_owned());
+        let Some(name) = safe_rel(&name) else { return Err(format!("The rar has an unsafe path: {name}")) };
+        let rel = match &root {
+            Some(r) => name.strip_prefix(r).map(Path::to_path_buf).unwrap_or(name),
+            None => name,
+        };
+        if !is_file || rel.as_os_str().is_empty() {
+            if !rel.as_os_str().is_empty() {
+                std::fs::create_dir_all(dest.join(&rel)).map_err(|e| format!("Couldn't make {}: {e}", rel.display()))?;
+            }
+            archive = header.skip().map_err(bad)?;
+            continue;
+        }
+        let out = dest.join(&rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+        }
+        archive = header.extract_to(&out).map_err(bad)?;
+        done += 1;
+        if done % 8 == 0 {
+            send(Event::Unpacking(done, total));
+        }
+    }
+    send(Event::Unpacking(total, total));
+    Ok(())
+}
+
+/// An archive entry's name as a path inside the install, or None if it would land outside it
+/// (absolute, a drive, or "..").
+fn safe_rel(name: &str) -> Option<PathBuf> {
+    let p = Path::new(name);
+    p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)).then(|| p.to_path_buf())
+}
+
+/// The folder every name sits in, if they all share one.
+fn shared_folder<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut root: Option<String> = None;
+    for name in names {
+        let (first, _) = name.split_once(['/', '\\'])?;
+        match &root {
+            None => root = Some(first.to_string()),
+            Some(r) if r == first => {}
+            Some(_) => return None,
+        }
+    }
+    root
+}
+
+fn unpack_7z(path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
+    let send = |e: Event| {
+        let _ = futures::executor::block_on(progress.clone().send(e));
+    };
+    let mut reader = sevenz_rust2::ArchiveReader::open(path, sevenz_rust2::Password::empty()).map_err(|e| format!("The download isn't a readable 7z: {e}"))?;
+    let files = &reader.archive().files;
+    // Every path is checked before anything is written.
+    if let Some(bad) = files.iter().find(|f| safe_rel(f.name()).is_none()) {
+        return Err(format!("The 7z has an unsafe path: {}", bad.name()));
+    }
+    // Folders listed on their own don't count towards the shared top folder.
+    let root = shared_folder(files.iter().filter(|f| !f.is_directory()).map(|f| f.name()));
+    let total = files.iter().filter(|f| !f.is_directory()).count();
+    std::fs::create_dir_all(dest).map_err(|e| format!("Couldn't make {}: {e}", dest.display()))?;
+    let mut done = 0;
+    let mut err = None;
+    reader
+        .for_each_entries(|entry, data| {
+            let Some(name) = safe_rel(entry.name()) else { return Ok(true) };
+            let rel = match &root {
+                Some(r) => name.strip_prefix(r).map(Path::to_path_buf).unwrap_or(name),
+                None => name,
+            };
+            if rel.as_os_str().is_empty() {
+                return Ok(true);
+            }
+            let out = dest.join(&rel);
+            let written = if entry.is_directory() {
+                std::fs::create_dir_all(&out).map_err(|e| format!("Couldn't make {}: {e}", out.display()))
+            } else {
+                done += 1;
+                if done % 8 == 0 {
+                    send(Event::Unpacking(done, total));
+                }
+                (|| {
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't make {}: {e}", parent.display()))?;
+                    }
+                    let mut w = std::fs::File::create(&out).map_err(|e| format!("Couldn't write {}: {e}", out.display()))?;
+                    std::io::copy(data, &mut w).map(|_| ()).map_err(|e| format!("Couldn't unpack {}: {e}", rel.display()))
+                })()
+            };
+            match written {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    err = Some(e);
+                    Ok(false)
+                }
+            }
+        })
+        .map_err(|e| format!("Couldn't unpack the 7z: {e}"))?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    send(Event::Unpacking(total, total));
+    Ok(())
+}
+
+fn unpack_zip(zip_path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender<Event>) -> Result<(), String> {
     let send = |e: Event| {
         let _ = futures::executor::block_on(progress.clone().send(e));
     };
@@ -374,13 +601,15 @@ mod tests {
         rt.block_on(async {
             let c = catalog().await.unwrap();
             let zips = c.releases.iter().filter(|r| r.asset.is_some()).count();
-            println!("releases {} (with a Windows zip {}), launcher-only {:?}", c.releases.len(), zips, c.launcher_only);
+            println!("releases {} (with something to install {})", c.releases.len(), zips);
             println!("newest stable {:?}, newest ptb {:?}", c.newest(false).map(|r| &r.version), c.newest(true).map(|r| &r.version));
             assert!(c.releases.iter().all(|r| r.asset.as_ref().is_none_or(|a| a.sha256.is_some())), "a zip without a checksum");
 
             let r: serde_json::Value = API.get(format!("{GITHUB}/tags/v1.1.0.6161-final")).send().await.unwrap().json().await.unwrap();
             let a = r["assets"].as_array().unwrap().iter().find(|a| a["name"] == "CloneHero-StandaloneServer.zip").unwrap();
             let asset = Asset {
+                manifest: None,
+                kind: Kind::Zip,
                 url: a["browser_download_url"].as_str().unwrap().into(),
                 size: a["size"].as_u64().unwrap(),
                 sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
@@ -404,6 +633,48 @@ mod tests {
         });
     }
 
+    /// Live: installs the 7z of an old version (0.21.6, ~54 MB) into a temp folder through the
+    /// same path as the Download tab, then shows what's in it. Cleans up.
+    /// `cargo test --release -- --ignored --nocapture live_7z`
+    #[test]
+    #[ignore]
+    fn live_7z() {
+        live_old("V0.21.6.0", Kind::SevenZ);
+    }
+
+    /// Live: the same for a .rar version (0.20, ~47 MB).
+    /// `cargo test --release -- --ignored --nocapture live_rar`
+    #[test]
+    #[ignore]
+    fn live_rar() {
+        live_old("V0.20.0.0", Kind::Rar);
+    }
+
+    fn live_old(tag: &str, kind: Kind) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let c = catalog().await.unwrap();
+            let of_kind: Vec<(&str, bool)> = c.releases.iter().filter_map(|r| r.asset.as_ref().filter(|a| a.kind == kind).map(|a| (r.tag.as_str(), a.sha256.is_some()))).collect();
+            println!("{kind:?} releases (tag, has checksum): {of_kind:?}");
+            let r = c.releases.iter().find(|r| r.tag == tag).expect("listed");
+            let asset = r.asset.clone().unwrap();
+            assert_eq!(asset.kind, kind);
+            assert!(asset.sha256.is_some());
+            let dest = std::env::temp_dir().join(format!("truss-launcher-7z-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dest);
+            let (mut tx, _rx) = futures::channel::mpsc::channel(4096);
+            let t = std::time::Instant::now();
+            let res = run_install(&r.tag, &asset, &dest, true, &mut tx).await;
+            println!("install: {res:?} in {:?}", t.elapsed());
+            for e in std::fs::read_dir(&dest).unwrap().flatten() {
+                println!("  {}", e.file_name().to_string_lossy());
+            }
+            println!("version.json: {:?}", std::fs::read_to_string(dest.join("Clone Hero_Data/version.json")).ok());
+            std::fs::remove_dir_all(&dest).unwrap();
+            res.unwrap();
+        });
+    }
+
     #[test]
     fn tags() {
         assert_eq!(parse_tag("v1.1.0.6161-final"), Some(("1.1.0.6161".into(), "final".into())));
@@ -413,12 +684,27 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_windows_zip() {
+    fn picks_the_windows_archive() {
         let a = |n: &str| GhAsset { name: n.into(), browser_download_url: String::new(), size: 0, digest: None };
+        let pick = |list: &[GhAsset]| windows_archive(list).map(|(a, k)| (a.name.clone(), k));
         let list = [a("CloneHero-StandaloneServer.zip"), a("CloneHero.v1.dmg"), a("CloneHero-Win-x64.zip")];
-        assert_eq!(windows_zip(&list).unwrap().name, "CloneHero-Win-x64.zip");
-        assert_eq!(windows_zip(&[a("CloneHero-Win64-Standalone.zip")]).unwrap().name, "CloneHero-Win64-Standalone.zip");
-        assert!(windows_zip(&[a("CloneHero-win64.exe"), a("clonehero-win64.7z")]).is_none());
+        assert_eq!(pick(&list), Some(("CloneHero-Win-x64.zip".into(), Kind::Zip)));
+        assert_eq!(pick(&[a("CloneHero-Win64-Standalone.zip")]), Some(("CloneHero-Win64-Standalone.zip".into(), Kind::Zip)));
+        assert_eq!(pick(&[a("CloneHero-win32.7z"), a("clonehero-win64.7z")]), Some(("clonehero-win64.7z".into(), Kind::SevenZ)));
+        assert_eq!(pick(&[a("CloneHero-win64.7z"), a("CloneHero-Win-x64.zip")]).unwrap().1, Kind::Zip, "a zip wins");
+        assert_eq!(pick(&[a("CloneHero-win32.rar"), a("CloneHero-win64.rar")]), Some(("CloneHero-win64.rar".into(), Kind::Rar)));
+        assert_eq!(pick(&[a("CloneHero-win64.exe"), a("CloneHero-linux.7z"), a("CloneHero-linux.rar")]), None);
+    }
+
+    #[test]
+    fn refuses_unsafe_paths() {
+        assert!(safe_rel("Clone Hero_Data/version.json").is_some());
+        assert!(safe_rel("../evil.dll").is_none());
+        assert!(safe_rel("a/../../evil.dll").is_none());
+        assert!(safe_rel("/abs.dll").is_none());
+        assert!(safe_rel("C:/Windows/evil.dll").is_none());
+        assert_eq!(shared_folder(["CloneHero-win64/Clone Hero.exe", "CloneHero-win64/Clone Hero_Data/a"].into_iter()), Some("CloneHero-win64".into()));
+        assert_eq!(shared_folder(["Clone Hero.exe", "Clone Hero_Data/a"].into_iter()), None);
     }
 
     #[test]

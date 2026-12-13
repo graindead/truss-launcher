@@ -120,3 +120,36 @@ pub fn badge(t: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// A page tab's text: muted until it's the current one or the pointer is on it.
+pub fn nav_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |t, s| button::Style {
+        background: None,
+        text_color: if active || matches!(s, button::Status::Hovered) { fg(t) } else { muted(t) },
+        ..Default::default()
+    }
+}
+
+/// A page tab, as in Truss: text that brightens on hover, with an accent underline under the
+/// current one.
+pub fn tab<'a, M: Clone + 'a>(label: &'static str, active: bool, size: u32, msg: M) -> iced::Element<'a, M> {
+    iced::widget::column![
+        button(iced::widget::text(label).size(size)).padding([6, 4]).style(nav_button(active)).on_press(msg),
+        container(iced::widget::space()).height(2).width(iced::Length::Fill).style(move |t: &Theme| container::Style {
+            background: active.then(|| accent(t).into()),
+            ..Default::default()
+        }),
+    ]
+    .width(iced::Length::Shrink)
+    .into()
+}
+
+/// Tooltips: a raised surface with a hairline outline, as in Truss.
+pub fn popup(t: &Theme) -> container::Style {
+    container::Style {
+        background: Some(raised(t).into()),
+        text_color: Some(fg(t)),
+        border: Border { color: hairline(t), width: 1.0, radius: 4.0.into() },
+        ..Default::default()
+    }
+}
