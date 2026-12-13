@@ -126,6 +126,8 @@ pub struct Store {
     pub installs: BTreeMap<String, Prefs>,
     /// New installs are normal rather than portable (portable is the default).
     pub install_normal: bool,
+    /// The theme's name; none is the first (Rust).
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

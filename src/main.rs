@@ -3,10 +3,14 @@
 
 mod account;
 mod files;
+mod icon_paint;
 mod installs;
 mod releases;
 mod self_update;
 mod style;
+mod taskbar_icon;
+mod themes;
+mod truss_themes;
 mod update;
 
 use files::Event;
@@ -20,15 +24,54 @@ use std::sync::Arc;
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
 pub fn main() -> iced::Result {
+    let theme = theme_by_name(Store::load().theme.as_deref(), &truss_themes::load());
     iced::application(App::boot, App::update, App::view)
         .title("Truss Launcher")
         .theme(App::theme)
         .window(iced::window::Settings {
             size: iced::Size::new(1000.0, 680.0),
-            icon: iced::window::icon::from_file_data(include_bytes!("../assets/truss-launcher-256.png"), None).ok(),
+            icon: app_icon(&theme).or_else(|| iced::window::icon::from_file_data(icon_paint::BASE_PNG, None).ok()),
             ..Default::default()
         })
         .run()
+}
+
+/// Every theme: Truss's and iced's, then the ones made in Truss.
+fn all_themes(made_in_truss: &[Theme]) -> Vec<Theme> {
+    themes::all().into_iter().chain(made_in_truss.iter().cloned()).collect()
+}
+
+/// The saved theme, or the first (Rust) when it's unset or gone.
+fn theme_by_name(name: Option<&str>, made_in_truss: &[Theme]) -> Theme {
+    name.and_then(|n| all_themes(made_in_truss).into_iter().find(|t| t.to_string() == n)).unwrap_or_else(themes::rust_theme)
+}
+
+/// The app icon in a theme's colours (see icon_paint.rs).
+fn app_icon_rgba(theme: &Theme) -> Option<(Vec<u8>, u32, u32)> {
+    let (accent, bg) = themes::icon_colors(theme);
+    icon_paint::recolor(accent, bg)
+}
+
+fn app_icon(theme: &Theme) -> Option<iced::window::Icon> {
+    let (rgba, w, h) = app_icon_rgba(theme)?;
+    iced::window::icon::from_rgba(rgba, w, h).ok()
+}
+
+/// Points this exe's taskbar pins and shortcuts at the theme's icon embedded in the exe (see
+/// build.rs), or back at the main icon for the first (Rust) theme and themes made in Truss.
+fn pin_icon_task(theme: &Theme) -> Task<Message> {
+    let name = theme.to_string();
+    let i = themes::all().iter().position(|t| t.to_string() == name).unwrap_or(0);
+    let id = (i > 0).then(|| themes::ICON_ID_BASE + i as u16);
+    Task::perform(async move { tokio::task::spawn_blocking(move || taskbar_icon::apply(id)).await }, |_| Message::Nothing)
+}
+
+/// What the main area shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Install,
+    Versions,
+    Settings,
 }
 
 /// Work on one install's files.
@@ -75,8 +118,11 @@ struct App {
     sign_in_task: Option<iced::task::Handle>,
     /// Versions to download (`None` while loading).
     catalog: Option<Result<releases::Catalog, String>>,
-    /// The Versions page is showing instead of an install.
-    show_versions: bool,
+    page: Page,
+    /// Themes made in Truss, read at start-up.
+    truss_themes: Vec<Theme>,
+    /// The window icon in the current theme's colours, for the Settings preview.
+    icon_preview: Option<iced::widget::image::Handle>,
     /// The release whose notes are open, by tag.
     notes_open: Option<String>,
     /// Installs in progress or finished, by release tag.
@@ -115,6 +161,8 @@ enum Message {
     GameSignedIn(Option<bool>),
     Nothing,
     ShowVersions,
+    ShowSettings,
+    ThemePicked(String),
     LoadCatalog,
     CatalogLoaded(Result<releases::Catalog, String>),
     ToggleNotes(String),
@@ -159,7 +207,7 @@ enum Message {
 impl App {
     fn boot() -> (App, Task<Message>) {
         let mut app = App {
-            theme: style::theme(),
+            theme: themes::rust_theme(),
             store: Store::load(),
             installs: Vec::new(),
             selected: None,
@@ -170,13 +218,17 @@ impl App {
             sign_in: SignIn::Idle,
             sign_in_task: None,
             catalog: None,
-            show_versions: false,
+            page: Page::Install,
+            truss_themes: truss_themes::load(),
+            icon_preview: None,
             notes_open: None,
             downloads: HashMap::new(),
             updates: HashMap::new(),
             self_update: SelfUpdate::Checking { manual: false },
         };
         self_update::cleanup_old();
+        app.theme = theme_by_name(app.store.theme.as_deref(), &app.truss_themes);
+        app.icon_preview = icon_handle(&app.theme);
         app.reload();
         if app.session.as_ref().is_some_and(account::Session::expired) {
             app.session = None;
@@ -190,7 +242,8 @@ impl App {
         };
         let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
         let me = Task::perform(self_update::check(), Message::SelfUpdateChecked);
-        (app, Task::batch([check, catalog, me]))
+        let pins = pin_icon_task(&app.theme);
+        (app, Task::batch([check, catalog, me, pins]))
     }
 
     fn theme(&self) -> Theme {
@@ -369,7 +422,24 @@ impl App {
                 };
             }
             Message::Nothing => {}
-            Message::ShowVersions => self.show_versions = true,
+            Message::ShowVersions => self.page = Page::Versions,
+            Message::ShowSettings => self.page = Page::Settings,
+            Message::ThemePicked(name) => {
+                let theme = theme_by_name(Some(&name), &self.truss_themes);
+                if theme.to_string() != name {
+                    return Task::none();
+                }
+                self.store.theme = (name != themes::rust_theme().to_string()).then_some(name);
+                self.save();
+                self.icon_preview = icon_handle(&theme);
+                let icon = match app_icon(&theme) {
+                    Some(icon) => iced::window::oldest().and_then(move |id| iced::window::set_icon(id, icon.clone())),
+                    None => Task::none(),
+                };
+                let pins = pin_icon_task(&theme);
+                self.theme = theme;
+                return Task::batch([icon, pins]);
+            }
             Message::LoadCatalog => {
                 self.catalog = None;
                 return Task::perform(releases::catalog(), Message::CatalogLoaded);
@@ -513,7 +583,7 @@ impl App {
             }
             Message::Select(k) => {
                 self.selected = Some(k);
-                self.show_versions = false;
+                self.page = Page::Install;
             }
             Message::Play(k) => {
                 let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
@@ -649,7 +719,7 @@ impl App {
         let get = button(column![text("Download a version…").size(14).font(BOLD), text("From Clone Hero's GitHub").size(12).style(style::muted_text)].spacing(3))
             .width(Length::Fill)
             .padding([8, 10])
-            .style(style::list_item(self.show_versions))
+            .style(style::list_item(self.page == Page::Versions))
             .on_press(Message::ShowVersions);
         let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
         let about = row![
@@ -659,14 +729,16 @@ impl App {
         ]
         .align_y(Alignment::Center)
         .padding([0, 10]);
-        let sidebar = container(column![scrollable(list).height(Length::Fill), container(get).padding(6), about].padding([0, 0]).spacing(2))
+        let settings = button(text("Settings").size(14).font(BOLD)).width(Length::Fill).padding([8, 10]).style(style::list_item(self.page == Page::Settings)).on_press(Message::ShowSettings);
+        let sidebar = container(column![scrollable(list).height(Length::Fill), container(column![get, settings].spacing(4)).padding(6), about].padding([0, 0]).spacing(2))
             .padding(iced::Padding { bottom: 6.0, ..Default::default() })
             .width(290)
             .height(Length::Fill)
             .style(style::panel);
 
         let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
-            _ if self.show_versions => self.versions_view(),
+            _ if self.page == Page::Versions => self.versions_view(),
+            _ if self.page == Page::Settings => self.settings_view(),
             Some(i) => self.detail(i),
             None => column![
                 text("No Clone Hero installs found").size(16).font(BOLD),
@@ -741,6 +813,75 @@ impl App {
             }
         };
         Some(container(line).padding([10, 14]).width(Length::Fill).style(style::panel).into())
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let current = self.theme.to_string();
+        let swatches = |list: Vec<Theme>| -> Element<'_, Message> {
+            iced::widget::Row::with_children(list.into_iter().map(|t| theme_swatch(t, &current))).spacing(8).wrap().vertical_spacing(8).into()
+        };
+        let ours: Vec<Theme> = themes::all().into_iter().take(themes::all().len() - Theme::ALL.len()).collect();
+        let mut theme_col = column![
+            row![
+                column![
+                    text(format!("Theme: {current}")).size(14).font(BOLD),
+                    hint("The same themes as Truss. The window, taskbar pins and shortcuts to Truss Launcher take the theme's colours."),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            ]
+            .push(match self.icon_preview.clone() {
+                Some(h) => Element::from(iced::widget::image(h).width(56).height(56)),
+                None => space().width(0).into(),
+            })
+            .spacing(12)
+            .align_y(Alignment::Center),
+            text("Truss").size(12).style(style::muted_text),
+            swatches(ours),
+            text("Iced").size(12).style(style::muted_text),
+            swatches(Theme::ALL.to_vec()),
+        ]
+        .spacing(10);
+        if !self.truss_themes.is_empty() {
+            theme_col = theme_col.push(text("Made in Truss").size(12).style(style::muted_text)).push(swatches(self.truss_themes.clone()));
+            theme_col = theme_col.push(hint("Themes made in Truss's Tools > Themes use their six main colours here; their icon on the taskbar stays the main one."));
+        }
+
+        let normal = self.store.install_normal;
+        let pick = |label: &'static str, chosen: bool, m: Message| button(text(label).size(13)).padding([5, 12]).style(style::choice(chosen)).on_press(m);
+        let installs = column![
+            row![
+                text("New installs").size(13),
+                pick("Portable", !normal, Message::SetInstallNormal(false)),
+                pick("Normal", normal, Message::SetInstallNormal(true)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            hint("How versions from Download a version… are installed. You can still change it there each time."),
+        ]
+        .spacing(6);
+
+        let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
+        let about = column![
+            row![
+                text(format!("Truss Launcher {}", self_update::current_version())).size(13),
+                space().width(Length::Fill),
+                small("Check for updates", (!checking).then_some(Message::CheckSelfUpdate)),
+            ]
+            .align_y(Alignment::Center),
+            hint("It checks for a newer version each time it starts, and asks before updating."),
+        ]
+        .spacing(6);
+
+        column![
+            text("Settings").size(22).font(BOLD),
+            section("Appearance", theme_col),
+            section("Installing versions", installs),
+            section("Truss Launcher", about),
+        ]
+        .spacing(16)
+        .padding([4, 8])
+        .into()
     }
 
     fn release(&self, tag: &str) -> Option<&releases::Release> {
@@ -881,7 +1022,7 @@ impl App {
     }
 
     fn list_row<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
-        let selected = !self.show_versions && self.selected.as_deref() == Some(i.key.as_str());
+        let selected = self.page == Page::Install && self.selected.as_deref() == Some(i.key.as_str());
         let mut top = row![text(i.version.clone().unwrap_or_else(|| "Unknown version".into())).size(14).font(BOLD)]
             .spacing(6)
             .align_y(Alignment::Center);
@@ -1171,6 +1312,35 @@ async fn play(exe: PathBuf, dir: PathBuf, args: Vec<String>) -> Result<u64, Stri
 
 async fn pick_folder(title: &'static str) -> Option<PathBuf> {
     rfd::AsyncFileDialog::new().set_title(title).pick_folder().await.map(|h| h.path().to_path_buf())
+}
+
+/// The Settings preview of the app icon in a theme's colours.
+fn icon_handle(theme: &Theme) -> Option<iced::widget::image::Handle> {
+    let (rgba, w, h) = app_icon_rgba(theme)?;
+    Some(iced::widget::image::Handle::from_rgba(w, h, rgba))
+}
+
+/// A theme to pick: its background with its text and accent colours, and its name.
+fn theme_swatch<'a>(t: Theme, current: &str) -> Element<'a, Message> {
+    let p = t.palette();
+    let name = t.to_string();
+    let chosen = name == current;
+    let dot = |c: iced::Color| container(space().width(10).height(10)).style(move |_: &Theme| container::Style {
+        background: Some(c.into()),
+        border: iced::Border { radius: 5.0.into(), ..Default::default() },
+        ..Default::default()
+    });
+    let face = container(
+        row![dot(p.primary), dot(p.text), text(name.clone()).size(12).color(p.text)].spacing(6).align_y(Alignment::Center),
+    )
+    .padding([6, 10])
+    .width(150)
+    .style(move |_: &Theme| container::Style {
+        background: Some(p.background.into()),
+        border: iced::Border { color: if chosen { p.primary } else { iced::Color { a: 0.25, ..p.text } }, width: if chosen { 2.0 } else { 1.0 }, radius: 6.0.into() },
+        ..Default::default()
+    });
+    button(face).padding(0).style(button::text).on_press(Message::ThemePicked(name)).into()
 }
 
 fn small<'a>(label: &'a str, on_press: Option<Message>) -> Element<'a, Message> {

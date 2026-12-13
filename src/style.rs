@@ -1,23 +1,8 @@
 //! Truss's look: quiet styling with hairline dividers, muted secondary text and the accent colour
-//! kept for what you act on. Same Rust theme as Truss.
+//! kept for what you act on. The colours come from the chosen theme (themes.rs).
 
-use iced::theme::Palette;
 use iced::widget::{button, container, text};
-use iced::{Background, Border, Color, Theme, color};
-
-pub fn theme() -> Theme {
-    Theme::custom(
-        "Rust",
-        Palette {
-            background: color!(0x1b1715),
-            text: color!(0xefe6de),
-            primary: color!(0xe2622a),
-            success: color!(0x7cc47f),
-            warning: color!(0xf2b545),
-            danger: color!(0xe5484d),
-        },
-    )
-}
+use iced::{Background, Border, Color, Theme};
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: 1.0 }
