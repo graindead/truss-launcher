@@ -153,3 +153,13 @@ pub fn popup(t: &Theme) -> container::Style {
         ..Default::default()
     }
 }
+
+/// A window over the page (Manage Accounts): raised, outlined and rounded.
+pub fn dialog(t: &Theme) -> container::Style {
+    container::Style {
+        background: Some(raised(t).into()),
+        text_color: Some(fg(t)),
+        border: Border { color: hairline(t), width: 1.0, radius: 10.0.into() },
+        ..Default::default()
+    }
+}

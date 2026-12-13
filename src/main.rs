@@ -20,10 +20,13 @@ mod window_frame;
 use files::Event;
 use iced::widget::{Column, button, column, container, progress_bar, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Font, Length, Task, Theme};
+use account::Session;
 use installs::{Install, Store};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const RENAME_ID: &str = "rename-install";
 
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
@@ -139,7 +142,12 @@ struct App {
     jobs: HashMap<String, Job>,
     status: Option<Status>,
     /// The Clone Hero sign-in, given to the game on Play.
-    session: Option<account::Session>,
+    /// Every signed-in Clone Hero account; the active one is given to the game on Play.
+    accounts: account::Accounts,
+    /// The account button's menu is open.
+    account_menu: bool,
+    /// The Manage Accounts window is open.
+    manage_accounts: bool,
     sign_in: SignIn,
     sign_in_task: Option<iced::task::Handle>,
     /// Versions to download (`None` while loading).
@@ -159,6 +167,8 @@ struct App {
     /// In-place updates being checked, waiting for a yes, or applied, by install key.
     updates: HashMap<String, Download>,
     self_update: SelfUpdate,
+    /// An install being renamed (by key) and the name typed so far.
+    renaming: Option<(String, String)>,
 }
 
 /// Updating Truss Launcher itself.
@@ -184,8 +194,16 @@ enum Message {
     SignInEvent(account::Event),
     CancelSignIn,
     OpenSignInLink,
-    SignOut,
-    AccountChecked(Result<account::Account, account::Problem>),
+    /// Signs out of one account (by `Session::key`).
+    SignOut(String),
+    /// Plays as this account (by key), or without one.
+    UseAccount(Option<String>),
+    ToggleAccountMenu,
+    ManageAccounts,
+    /// Closes the account menu and the Manage Accounts window.
+    CloseOverlays,
+    SignOutAll,
+    AccountChecked(String, Result<account::Account, account::Problem>),
     /// Whether the game loaded the account after Play (`None`: couldn't tell).
     GameSignedIn(Option<bool>),
     Nothing,
@@ -221,6 +239,12 @@ enum Message {
     Exited(String, Result<u64, String>),
     Args(String),
     MakeDefault(String),
+    StartRename(String),
+    RenameInput(String),
+    SaveRename,
+    CancelRename,
+    /// Hides an install's update prompt until a version newer than this one is out.
+    DismissUpdate(String, String),
     AddInstall,
     Added(Option<PathBuf>),
     Remove(String),
@@ -248,7 +272,9 @@ impl App {
             running: None,
             jobs: HashMap::new(),
             status: None,
-            session: account::load(),
+            accounts: account::Accounts::load(),
+            account_menu: false,
+            manage_accounts: false,
             sign_in: SignIn::Idle,
             sign_in_task: None,
             catalog: None,
@@ -261,22 +287,24 @@ impl App {
             downloads: HashMap::new(),
             updates: HashMap::new(),
             self_update: SelfUpdate::Checking { manual: false },
+            renaming: None,
         };
         self_update::cleanup_old();
         app.theme = theme_by_name(app.store.theme.as_deref(), &app.truss_themes);
         app.icon_preview = icon_handle(&app.theme);
         app.title_bar.set_icon(app_icon_rgba(&app.theme));
         app.reload();
-        if app.session.as_ref().is_some_and(account::Session::expired) {
-            app.session = None;
-            account::forget();
-            app.status = Some(Status::Info("Your Clone Hero sign-in ran out. Sign in again to play online with your account.".into()));
+        let expired: Vec<String> = app.accounts.list.iter().filter(|s| s.expired()).map(Session::key).collect();
+        if !expired.is_empty() {
+            let names: Vec<String> = expired.iter().filter_map(|k| app.accounts.remove(k)).map(|s| s.name()).collect();
+            let _ = app.accounts.save();
+            app.status = Some(Status::Info(format!("The sign-in for {} ran out. Sign in again to play online with it.", names.join(", "))));
         }
-        // Make sure the saved sign-in still works (and pick up a changed username).
-        let check = match &app.session {
-            Some(s) => Task::perform(account::me(s.session_token.clone()), Message::AccountChecked),
-            None => Task::none(),
-        };
+        // Make sure each saved sign-in still works (and pick up changed usernames).
+        let check = Task::batch(app.accounts.list.iter().map(|s| {
+            let key = s.key();
+            Task::perform(account::me(s.session_token.clone()), move |r| Message::AccountChecked(key.clone(), r))
+        }));
         let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
         let me = Task::perform(self_update::check(), Message::SelfUpdateChecked);
         let pins = pin_icon_task(&app.theme);
@@ -400,11 +428,15 @@ impl App {
                 }
             }
             Message::SignIn => {
+                self.account_menu = false;
+                self.manage_accounts = false;
                 if let Some(h) = self.sign_in_task.take() {
                     h.abort();
                 }
                 self.sign_in = SignIn::Starting;
-                self.status = None;
+                self.status = self.accounts.active().map(|s| {
+                    Status::Info(format!("To add a different account, sign out on Clone Hero's page in your browser if it signs you straight back in as {}.", s.name()))
+                });
                 let (task, handle) = Task::run(account::sign_in(), Message::SignInEvent).abortable();
                 self.sign_in_task = Some(handle);
                 return task;
@@ -425,12 +457,12 @@ impl App {
                 self.sign_in_task = None;
                 match result {
                     Ok(s) => {
-                        if let Err(e) = account::save(&s) {
-                            self.status = Some(Status::Error(format!("Signed in for now, but it wasn't saved: {e}")));
-                        } else {
-                            self.status = Some(Status::Info(format!("Signed in as {}. Play now starts Clone Hero signed in.", s.name())));
-                        }
-                        self.session = Some(s);
+                        let name = s.name();
+                        self.accounts.add(s);
+                        self.status = Some(match self.accounts.save() {
+                            Err(e) => Status::Error(format!("Signed in for now, but it wasn't saved: {e}")),
+                            Ok(()) => Status::Info(format!("Signed in as {name}; it's now the active account.")),
+                        });
                     }
                     Err(e) => self.status = Some(Status::Error(e)),
                 }
@@ -448,29 +480,65 @@ impl App {
                     self.status = Some(Status::Error(format!("Couldn't open your browser: {e}")));
                 }
             }
-            Message::SignOut => {
-                account::forget();
-                self.status = Some(Status::Info("Signed out. Play starts Clone Hero without your account.".into()));
-                if let Some(s) = self.session.take() {
-                    return Task::perform(account::sign_out(s.session_token), |_| Message::Nothing);
+            Message::SignOut(key) => {
+                let Some(s) = self.accounts.remove(&key) else { return Task::none() };
+                let _ = self.accounts.save();
+                self.status = Some(Status::Info(match self.accounts.active() {
+                    Some(now) => format!("Signed out of {}. {} is now the active account.", s.name(), now.name()),
+                    None => format!("Signed out of {}. Clone Hero now starts without an account.", s.name()),
+                }));
+                return Task::perform(account::sign_out(s.session_token), |_| Message::Nothing);
+            }
+            Message::ToggleAccountMenu => {
+                self.account_menu = !self.account_menu;
+                self.manage_accounts = false;
+            }
+            Message::ManageAccounts => {
+                self.account_menu = false;
+                self.manage_accounts = true;
+            }
+            Message::CloseOverlays => {
+                self.account_menu = false;
+                self.manage_accounts = false;
+            }
+            Message::SignOutAll => {
+                let all = std::mem::take(&mut self.accounts.list);
+                self.accounts.active = None;
+                let _ = self.accounts.save();
+                self.manage_accounts = false;
+                self.status = Some(Status::Info("Signed out of every account. Clone Hero now starts without one.".into()));
+                return Task::batch(all.into_iter().map(|s| Task::perform(account::sign_out(s.session_token), |_| Message::Nothing)));
+            }
+            Message::UseAccount(key) => {
+                self.account_menu = false;
+                self.accounts.set_active(key);
+                if let Err(e) = self.accounts.save() {
+                    self.status = Some(Status::Error(format!("Couldn't save which account to use: {e}")));
                 }
             }
-            Message::AccountChecked(Ok(a)) => {
-                if let Some(s) = &mut self.session
+            Message::AccountChecked(key, Ok(a)) => {
+                // Its key may change with a new name; the active choice follows it.
+                let was_active = self.accounts.active.as_deref() == Some(key.as_str());
+                if let Some(s) = self.accounts.get_mut(&key)
                     && (a.username.is_some() && a.username != s.username)
                 {
                     s.username = a.username;
                     s.account_id = a.account_id.or(s.account_id);
-                    let _ = account::save(s);
+                    let new_key = s.key();
+                    if was_active {
+                        self.accounts.active = Some(new_key);
+                    }
+                    let _ = self.accounts.save();
                 }
             }
-            Message::AccountChecked(Err(account::Problem::SignedOut)) => {
-                self.session = None;
-                account::forget();
-                self.status = Some(Status::Info("Clone Hero no longer accepts your sign-in. Sign in again to play online with your account.".into()));
+            Message::AccountChecked(key, Err(account::Problem::SignedOut)) => {
+                if let Some(s) = self.accounts.remove(&key) {
+                    let _ = self.accounts.save();
+                    self.status = Some(Status::Info(format!("Clone Hero no longer accepts the sign-in for {}. Sign in again to play online with it.", s.name())));
+                }
             }
             // Offline or the server's down: keep the sign-in, it may still work in the game.
-            Message::AccountChecked(Err(account::Problem::Unknown)) => {}
+            Message::AccountChecked(_, Err(account::Problem::Unknown)) => {}
             Message::GameSignedIn(seen) => {
                 self.status = match seen {
                     Some(true) => Some(Status::Info("Clone Hero loaded your account ✓".into())),
@@ -660,7 +728,7 @@ impl App {
                 let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
                 let (exe, dir) = (i.exe.clone(), i.dir.clone());
                 let mut args = Vec::new();
-                if let Some(s) = &self.session {
+                if let Some(s) = self.accounts.active() {
                     args.push("--lbsToken".to_string());
                     args.push(s.game_token().to_string());
                 }
@@ -668,7 +736,7 @@ impl App {
                 self.running = Some(k.clone());
                 self.status = None;
                 let game = Task::perform(play(exe, dir, args), move |r| Message::Exited(k, r));
-                if self.session.is_none() {
+                if self.accounts.active().is_none() {
                     return game;
                 }
                 let check = Task::perform(account::game_loaded_account(std::time::SystemTime::now()), Message::GameSignedIn);
@@ -694,6 +762,31 @@ impl App {
             }
             Message::MakeDefault(k) => {
                 self.store.default = Some(k);
+                self.save();
+            }
+            Message::StartRename(k) => {
+                let current = self.find(&k).map(|i| i.label()).unwrap_or_default();
+                self.renaming = Some((k, current));
+                return iced::widget::operation::focus(RENAME_ID).chain(iced::widget::operation::select_all(RENAME_ID));
+            }
+            Message::RenameInput(s) => {
+                if let Some((_, name)) = &mut self.renaming {
+                    *name = s;
+                }
+            }
+            Message::SaveRename => {
+                if let Some((k, name)) = self.renaming.take() {
+                    let name = name.trim().to_string();
+                    let version = self.find(&k).and_then(|i| i.version.clone());
+                    // Blank, or just the version again, goes back to showing the version.
+                    self.store.prefs(&k).name = (!name.is_empty() && Some(&name) != version.as_ref()).then_some(name);
+                    self.save();
+                    self.reload();
+                }
+            }
+            Message::CancelRename => self.renaming = None,
+            Message::DismissUpdate(k, version) => {
+                self.store.prefs(&k).dismissed_update = Some(version);
                 self.save();
             }
             Message::AddInstall => return Task::perform(pick_folder("Pick a Clone Hero folder"), Message::Added),
@@ -773,9 +866,9 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         // Right of the tabs: who's signed in, and Play for the default install.
-        let mut actions = row![self.account_view()].spacing(10).align_y(Alignment::Center);
+        let mut actions = row![].spacing(10).align_y(Alignment::Center);
         if let Some(d) = self.store.default.as_deref().and_then(|k| self.find(k)).filter(|i| i.exists) {
-            let label = format!("Play {}", d.version.as_deref().unwrap_or("default"));
+            let label = format!("Play {}", d.name.as_deref().or(d.version.as_deref()).unwrap_or("default"));
             actions = actions.push(
                 button(text(label).size(12).font(BOLD))
                     .padding([5, 14])
@@ -783,6 +876,8 @@ impl App {
                     .on_press_maybe(self.running.is_none().then(|| Message::Play(d.key.clone()))),
             );
         }
+
+        actions = actions.push(self.account_view());
 
         let content: Element<'_, Message> = match self.page {
             Page::Versions => pane(self.versions_view()),
@@ -826,7 +921,92 @@ impl App {
         }
         let page = container(page).width(Length::Fill).height(Length::Fill);
         let window = column![self.title_bar.view(self.tabs(), actions.into(), Message::TitleBar), page].into();
-        self.title_bar.frame(window, Message::TitleBar)
+        let framed = self.title_bar.frame(window, Message::TitleBar);
+        // A click outside the menu or window closes it. The menu sits inside the click area and
+        // swallows its own clicks (opaque), so only clicks elsewhere reach it.
+        let overlay = |content: Element<'static, Message>, dim: bool| -> Element<'static, Message> {
+            iced::widget::mouse_area(container(content).width(Length::Fill).height(Length::Fill).style(move |_: &Theme| container::Style {
+                background: dim.then(|| iced::Color { a: 0.45, ..iced::Color::BLACK }.into()),
+                ..Default::default()
+            }))
+            .on_press(Message::CloseOverlays)
+            .into()
+        };
+        if self.account_menu {
+            // Under the account button, which sits just left of the window buttons.
+            let menu = container(iced::widget::opaque(self.account_menu_view())).align_right(Length::Fill).padding(iced::Padding { top: 40.0, right: 146.0, ..Default::default() });
+            return iced::widget::stack![framed, overlay(menu.into(), false)].into();
+        }
+        if self.manage_accounts {
+            let dialog = container(iced::widget::opaque(self.manage_accounts_view())).center(Length::Fill);
+            return iced::widget::stack![framed, overlay(dialog.into(), true)].into();
+        }
+        framed
+    }
+
+    /// The account button's menu, in Truss's style: the accounts (the active one tinted with the
+    /// accent, as a selected row is), then "Manage accounts…".
+    fn account_menu_view(&self) -> Element<'static, Message> {
+        let mut col = column![container(text("Play as").size(11).style(style::muted_text)).padding([2, 4])].spacing(2).padding(6).width(230);
+        for s in &self.accounts.list {
+            let active = self.accounts.active.as_deref() == Some(s.key().as_str());
+            let mut r = row![text(s.name()).size(13)].spacing(8).align_y(Alignment::Center);
+            if active {
+                r = r.push(space().width(Length::Fill)).push(text("active").size(11).style(style::accent_text));
+            }
+            col = col.push(button(r).width(Length::Fill).padding([7, 10]).style(style::list_item(active)).on_press_maybe((!active).then(|| Message::UseAccount(Some(s.key())))));
+        }
+        col = col
+            .push(container(container(space().height(1)).width(Length::Fill).style(|t: &Theme| container::Style { background: Some(style::hairline(t).into()), ..Default::default() })).padding([4, 4]))
+            .push(button(text("Manage accounts…").size(13)).width(Length::Fill).padding([7, 10]).style(style::list_item(false)).on_press(Message::ManageAccounts));
+        container(col).style(style::popup).into()
+    }
+
+    /// The Manage Accounts window, laid out like Truss's own panels: a bold title and a muted
+    /// hint, the accounts as rows (the active one tinted), and plain worded buttons.
+    fn manage_accounts_view(&self) -> Element<'static, Message> {
+        let mut list = column![].spacing(4);
+        for s in &self.accounts.list {
+            let key = s.key();
+            let active = self.accounts.active.as_deref() == Some(key.as_str());
+            let mut name = row![text(s.name()).size(14).font(BOLD)].spacing(8).align_y(Alignment::Center);
+            if active {
+                name = name.push(text("active").size(11).style(style::accent_text));
+            }
+            let pick = button(name).width(Length::Fill).padding([8, 10]).style(style::list_item(active)).on_press_maybe((!active).then(|| Message::UseAccount(Some(key.clone()))));
+            let out = button(text("Sign out").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::SignOut(key));
+            list = list.push(row![pick, out].spacing(6).align_y(Alignment::Center));
+        }
+        if self.accounts.list.is_empty() {
+            list = list.push(hint("No accounts signed in. Clone Hero starts without one."));
+        }
+        let busy = !matches!(self.sign_in, SignIn::Idle);
+        // Only worth offering with more than one account.
+        let sign_out_all: Element<'static, Message> = if self.accounts.list.len() > 1 {
+            button(text("Sign out of all").size(12).style(style::bad_text)).padding([4, 8]).style(style::subtle).on_press(Message::SignOutAll).into()
+        } else {
+            space().width(0).into()
+        };
+        let card = column![
+            column![
+                text("Accounts").size(20).font(BOLD),
+                hint("Clone Hero starts signed in as the active account. Click another to switch."),
+            ]
+            .spacing(4),
+            list,
+            row![
+                button(text("Add account").size(13)).padding([6, 14]).style(button::primary).on_press_maybe((!busy).then_some(Message::SignIn)),
+                sign_out_all,
+                space().width(Length::Fill),
+                small("Close", Some(Message::CloseOverlays)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(16)
+        .padding(20)
+        .width(420);
+        container(card).style(style::dialog).into()
     }
 
     /// The banner about a newer Truss Launcher, when there's something to say.
@@ -1095,7 +1275,7 @@ impl App {
     /// Who's signed in, or the button to sign in.
     fn account_view(&self) -> Element<'_, Message> {
         let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
-        match (&self.session, &self.sign_in) {
+        match (&self.accounts.active(), &self.sign_in) {
             (_, SignIn::Starting) => text("Starting sign-in…").size(13).style(style::muted_text).into(),
             (_, SignIn::Waiting { shape, .. }) => {
                 let waiting = text("Finish signing in in your browser…").size(13).style(style::accent_text);
@@ -1112,17 +1292,22 @@ impl App {
                     .align_y(Alignment::Center)
                     .into()
             }
-            (Some(s), SignIn::Idle) => row![text("●").size(11).style(style::good_text), text(s.name()).size(13), quiet("Sign out", Message::SignOut)]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
-            (None, SignIn::Idle) => small("Sign in", Some(Message::SignIn)),
+            (_, SignIn::Idle) if self.accounts.list.is_empty() => small("Sign in", Some(Message::SignIn)),
+            (_, SignIn::Idle) => {
+                // The active account (or none); its menu switches, adds and manages accounts.
+                let name = self.accounts.active().map_or("No account".to_string(), |s| s.name());
+                button(row![text(name).size(13), icon('\u{E70D}', 8).style(style::muted_text)].spacing(8).align_y(Alignment::Center))
+                    .padding([5, 10])
+                    .style(style::choice(self.account_menu))
+                    .on_press(Message::ToggleAccountMenu)
+                    .into()
+            }
         }
     }
 
     fn list_row<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
         let selected = self.page == Page::Install && self.selected.as_deref() == Some(i.key.as_str());
-        let mut top = row![text(i.version.clone().unwrap_or_else(|| "Unknown version".into())).size(14).font(BOLD)]
+        let mut top = row![text(i.label()).size(14).font(BOLD)]
             .spacing(6)
             .align_y(Alignment::Center);
         if self.running.as_deref() == Some(i.key.as_str()) {
@@ -1135,8 +1320,13 @@ impl App {
         if let Some(c) = &i.channel {
             top = top.push(container(text(c.as_str()).size(11)).padding([1, 6]).style(style::badge));
         }
+        // A named install keeps its version in sight under the name.
+        let place = match (&i.name, &i.version) {
+            (Some(_), Some(v)) => format!("{v} · {}", i.short_dir()),
+            _ => i.short_dir(),
+        };
         let sub = if i.exists {
-            text(i.short_dir()).size(12).style(style::muted_text)
+            text(place).size(12).style(style::muted_text)
         } else {
             text(format!("Not found: {}", i.short_dir())).size(12).style(style::warn_text)
         };
@@ -1155,7 +1345,8 @@ impl App {
         let updating = self.updates.get(k).is_some_and(|u| matches!(u.state, releases::Event::Applying(..)));
         let busy = job.is_some_and(Job::busy) || updating;
 
-        let mut facts: Vec<String> = i.channel.iter().chain(&i.tag).cloned().collect();
+        let mut facts: Vec<String> = i.name.as_ref().and(i.version.as_ref()).map(|v| format!("Clone Hero {v}")).into_iter().collect();
+        facts.extend(i.channel.iter().chain(&i.tag).cloned());
         facts.push(if i.portable { "portable" } else { "normal install" }.into());
         facts.push(if i.official { "from the official launcher" } else { "added by you" }.into());
         let play_label = if self.running.as_deref() == Some(k.as_str()) { "Running…" } else { "Play" };
@@ -1163,9 +1354,27 @@ impl App {
             .padding([10, 30])
             .style(button::primary)
             .on_press_maybe((self.running.is_none() && i.exists && !busy).then(|| Message::Play(k.clone())));
+        let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
+        let title: Element<'a, Message> = match &self.renaming {
+            Some((rk, name)) if rk == k => row![
+                text_input("Name", name)
+                    .id(RENAME_ID)
+                    .on_input(Message::RenameInput)
+                    .on_submit(Message::SaveRename)
+                    .size(18)
+                    .padding([4, 8])
+                    .width(Length::Fixed(280.0)),
+                small("Save", Some(Message::SaveRename)),
+                quiet("Cancel", Message::CancelRename),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            _ => row![text(i.title()).size(22).font(BOLD), quiet("Rename", Message::StartRename(k.clone()))].spacing(8).align_y(Alignment::Center).into(),
+        };
         let heading = row![
-            column![text(i.title()).size(22).font(BOLD), text(facts.join(" · ")).size(13).style(style::muted_text)].spacing(4),
-            space().width(Length::Fill),
+            // The text takes what's left, so a narrow window wraps it instead of squashing Play.
+            column![title, text(facts.join(" · ")).size(13).style(style::muted_text)].spacing(4).width(Length::Fill),
             play,
         ]
         .spacing(12)
@@ -1216,12 +1425,28 @@ impl App {
         );
 
         let is_default = self.store.default.as_deref() == Some(k.as_str());
-        let footer = row![
+        let newer = self.newer_than(i).filter(|_| i.exists);
+        // The update prompt shows for the default install (any install while none is default),
+        // until dismissed for that version; an update already under way always shows.
+        let prompt = newer.filter(|n| {
+            self.updates.contains_key(k)
+                || ((is_default || self.store.default.is_none()) && prefs.and_then(|p| p.dismissed_update.as_ref()) != Some(&n.version))
+        });
+        let mut footer = row![
             small(if is_default { "Default ★" } else { "Make default" }, (!is_default).then(|| Message::MakeDefault(k.clone()))),
             space().width(Length::Fill),
-            button(text("Remove from list").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::Remove(k.clone())),
         ]
+        .spacing(4)
         .align_y(Alignment::Center);
+        // On the default install, a dismissed prompt leaves a quiet button down here; other installs show nothing.
+        if let (Some(n), None, true) = (newer, prompt, is_default) {
+            footer = footer.push(
+                button(text(format!("Update to {}…", n.version)).size(12)).padding([4, 8]).style(style::subtle).on_press(Message::UpdateCheck(k.clone())),
+            );
+        }
+        let footer = footer.push(
+            button(text("Remove from list").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::Remove(k.clone())),
+        );
 
         let mut col = column![heading, folder].spacing(18).padding([4, 8]);
         if i.exists && !i.portable {
@@ -1240,9 +1465,7 @@ impl App {
                 .spacing(6),
             ));
         }
-        if let Some(newer) = self.newer_than(i)
-            && i.exists
-        {
+        if let Some(newer) = prompt {
             col = col.push(section("Update", self.update_view(i, newer)));
         }
         if !i.exists {
@@ -1265,8 +1488,10 @@ impl App {
                     row![
                         text(format!("Clone Hero {to} is out.")).size(13).style(style::accent_text),
                         space().width(Length::Fill),
+                        button(text("Dismiss").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::DismissUpdate(k.clone(), to.to_string())),
                         button(text(format!("Update to {to}…")).size(13)).padding([6, 12]).style(button::primary).on_press(Message::UpdateCheck(k.clone())),
                     ]
+                    .spacing(6)
                     .align_y(Alignment::Center),
                     hint(format!("Downloads {to} ({} MB) and shows exactly what would change first; nothing in this folder changes until you confirm.", newer.asset.as_ref().map_or(0, |a| a.size >> 20))),
                 ]
@@ -1441,6 +1666,13 @@ fn theme_swatch<'a>(t: Theme, current: &str) -> Element<'a, Message> {
         ..Default::default()
     });
     button(face).padding(0).style(button::text).on_press(Message::ThemePicked(name)).into()
+}
+
+/// Windows' own icon font (Windows 10 and 11), as the title bar's buttons use.
+const ICONS: Font = Font::with_name("Segoe MDL2 Assets");
+
+fn icon(glyph: char, size: u32) -> iced::widget::Text<'static> {
+    text(glyph.to_string()).font(ICONS).size(size)
 }
 
 fn small<'a>(label: &'a str, on_press: Option<Message>) -> Element<'a, Message> {

@@ -33,6 +33,8 @@ pub struct Install {
     pub backups: Vec<crate::update::Backup>,
     /// Keeps its settings, scores and songs folder inside itself (see `is_portable`).
     pub portable: bool,
+    /// The name the user gave it in Truss Launcher.
+    pub name: Option<String>,
 }
 
 /// Clone Hero runs portable (settings, scores and the songs folder kept inside the install,
@@ -66,14 +68,23 @@ impl Install {
             official_playtime: 0,
             official_last_played: None,
             manifest: None,
+            name: None,
         }
     }
 
     pub fn title(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
         match &self.version {
             Some(v) => format!("Clone Hero {v}"),
             None => "Clone Hero (unknown version)".into(),
         }
+    }
+
+    /// What the install list calls it: its name, else its version.
+    pub fn label(&self) -> String {
+        self.name.clone().or_else(|| self.version.clone()).unwrap_or_else(|| "Unknown version".into())
     }
 
     /// The folder, with the user's own folder left off the front.
@@ -142,6 +153,10 @@ pub struct Prefs {
     pub installed_version: Option<String>,
     /// That version's channel ("stable" or "ptb").
     pub installed_channel: Option<String>,
+    /// The user's own name for this install.
+    pub name: Option<String>,
+    /// The newest version whose update prompt was dismissed here; a newer one shows it again.
+    pub dismissed_update: Option<String>,
 }
 
 fn store_path() -> Option<PathBuf> {
@@ -273,6 +288,7 @@ pub fn discover(store: &Store) -> Vec<Install> {
     let mut out: Vec<Install> = found.into_values().filter(|i| !store.hidden.contains(&i.key)).collect();
     for i in &mut out {
         if let Some(p) = store.installs.get(&i.key) {
+            i.name = p.name.clone().filter(|n| !n.trim().is_empty());
             if i.version.is_none() {
                 i.version = p.installed_version.clone();
             }

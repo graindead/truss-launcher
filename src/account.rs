@@ -13,8 +13,10 @@
 //! as `--lbsToken` (its log shows `GetAccountCoroutine`). Replies are still read leniently, and
 //! the sign-in reply's field names (never values) are kept in case the form changes.
 //!
-//! The session is saved encrypted with Windows DPAPI, for this Windows user only, and never
-//! written in plain text or shown.
+//! Several accounts can be signed in at once, as in the official launcher; one is active and is
+//! what Play uses (or none, to play without an account). They're saved together, encrypted with
+//! Windows DPAPI for this Windows user only (`accounts.dat`), and never written in plain text or
+//! shown. A single sign-in saved by an earlier version (`session.dat`) is moved over.
 
 use futures::{SinkExt, Stream};
 use serde::{Deserialize, Serialize};
@@ -92,27 +94,99 @@ impl Session {
     }
 }
 
-fn session_path() -> Option<PathBuf> {
-    directories::ProjectDirs::from("", "", "Truss Launcher").map(|d| d.data_dir().join("session.dat"))
+fn data_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "Truss Launcher").map(|d| d.data_dir().to_path_buf())
 }
 
-pub fn load() -> Option<Session> {
-    let bytes = std::fs::read(session_path()?).ok()?;
-    serde_json::from_slice(&unprotect(&bytes)?).ok()
+/// Every signed-in account, and which one Play uses.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Accounts {
+    pub list: Vec<Session>,
+    /// `Session::key` of the account Play uses; none to play without one.
+    pub active: Option<String>,
 }
 
-pub fn save(s: &Session) -> Result<(), String> {
-    let path = session_path().ok_or("No folder to save the sign-in in")?;
-    let plain = serde_json::to_vec(s).map_err(|e| e.to_string())?;
-    // Never written unencrypted: if encryption fails, nothing is saved.
-    let sealed = protect(&plain).ok_or("Windows couldn't encrypt the sign-in, so it wasn't saved")?;
-    std::fs::create_dir_all(path.parent().ok_or("No folder")?).map_err(|e| e.to_string())?;
-    std::fs::write(path, sealed).map_err(|e| e.to_string())
+impl Session {
+    /// Tells accounts apart: the account id, else the name, else the token's start.
+    pub fn key(&self) -> String {
+        match (self.account_id, &self.username) {
+            (Some(id), _) => format!("id:{id}"),
+            (None, Some(n)) => format!("name:{n}"),
+            (None, None) => format!("token:{}", self.session_token.chars().take(6).collect::<String>()),
+        }
+    }
 }
 
-pub fn forget() {
-    if let Some(p) = session_path() {
-        let _ = std::fs::remove_file(p);
+impl Accounts {
+    pub fn active(&self) -> Option<&Session> {
+        let k = self.active.as_deref()?;
+        self.list.iter().find(|s| s.key() == k)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Session> {
+        self.list.iter_mut().find(|s| s.key() == key)
+    }
+
+    /// Adds a sign-in (replacing an older one of the same account) and makes it the active one.
+    pub fn add(&mut self, s: Session) {
+        let k = s.key();
+        match self.list.iter_mut().find(|x| x.key() == k) {
+            Some(old) => *old = s,
+            None => self.list.push(s),
+        }
+        self.active = Some(k);
+    }
+
+    /// Takes an account off; if it was active, the next one (if any) becomes active.
+    pub fn remove(&mut self, key: &str) -> Option<Session> {
+        let i = self.list.iter().position(|s| s.key() == key)?;
+        let s = self.list.remove(i);
+        if self.active.as_deref() == Some(key) {
+            self.active = self.list.first().map(Session::key);
+        }
+        Some(s)
+    }
+
+    /// Plays as `key`, or without an account for None. Unknown keys change nothing.
+    pub fn set_active(&mut self, key: Option<String>) {
+        if key.as_ref().is_none_or(|k| self.list.iter().any(|s| &s.key() == k)) {
+            self.active = key;
+        }
+    }
+
+    /// Reads the saved accounts (moving over a single sign-in saved by an earlier version).
+    pub fn load() -> Accounts {
+        let Some(dir) = data_dir() else { return Accounts::default() };
+        if let Some(a) = std::fs::read(dir.join("accounts.dat")).ok().and_then(|b| unprotect(&b)).and_then(|p| serde_json::from_slice::<Accounts>(&p).ok()) {
+            return a;
+        }
+        let old = dir.join("session.dat");
+        let Some(s) = std::fs::read(&old).ok().and_then(|b| unprotect(&b)).and_then(|p| serde_json::from_slice::<Session>(&p).ok()) else {
+            return Accounts::default();
+        };
+        let mut a = Accounts::default();
+        a.add(s);
+        if a.save().is_ok() {
+            let _ = std::fs::remove_file(old);
+        }
+        a
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let dir = data_dir().ok_or("No folder to save sign-ins in")?;
+        let path = dir.join("accounts.dat");
+        if self.list.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
+        }
+        let plain = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        // Never written unencrypted: if encryption fails, nothing is saved.
+        let sealed = protect(&plain).ok_or("Windows couldn't encrypt the sign-ins, so they weren't saved")?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let tmp = dir.join("accounts.dat.tmp");
+        std::fs::write(&tmp, sealed).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 }
 
@@ -387,7 +461,7 @@ mod tests {
     #[test]
     #[ignore]
     fn saved_form() {
-        let s = load().expect("no saved sign-in");
+        let s = Accounts::load().active().cloned().expect("no saved sign-in");
         println!("reply: {}", s.reply_shape);
         println!("game gets: {}", if s.lbs_token.is_some() { "lbsToken" } else { "sessionToken" });
         println!("expires set: {}, expired: {}, has name: {}, has id: {}", s.expires.is_some(), s.expired(), s.username.is_some(), s.account_id.is_some());
@@ -412,7 +486,7 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_build_urls() {
-        let s = load().expect("no saved sign-in");
+        let s = Accounts::load().active().cloned().expect("no saved sign-in");
         let bodies = std::env::var("PROBE").unwrap_or_else(|_| "{}".into());
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -423,6 +497,41 @@ mod tests {
                 println!("POST {body} -> {st}: {}", unsigned(&v));
             }
         });
+    }
+
+    /// Shows the saved accounts' keys and which is active (no tokens).
+    /// `cargo test -- --ignored --nocapture saved_accounts`
+    #[test]
+    #[ignore]
+    fn saved_accounts() {
+        let a = Accounts::load();
+        for s in &a.list {
+            println!("key {:?}, name set: {}, id set: {}, expired: {}", s.key().split(':').next(), s.username.is_some(), s.account_id.is_some(), s.expired());
+        }
+        println!("active matches one: {}, active is set: {}", a.active().is_some(), a.active.is_some());
+    }
+
+    #[test]
+    fn accounts_switch_and_remove() {
+        let s = |id: u64, name: &str| Session { session_token: format!("t{id}"), account_id: Some(id), username: Some(name.into()), ..Default::default() };
+        let mut a = Accounts::default();
+        a.add(s(1, "one"));
+        a.add(s(2, "two"));
+        assert_eq!(a.active().unwrap().name(), "two", "a new sign-in becomes active");
+        a.set_active(Some("id:1".into()));
+        assert_eq!(a.active().unwrap().name(), "one");
+        a.set_active(Some("id:9".into()));
+        assert_eq!(a.active().unwrap().name(), "one", "unknown accounts are ignored");
+        a.add(Session { session_token: "new".into(), ..s(1, "one renamed") });
+        assert_eq!(a.list.len(), 2, "signing in again replaces the old sign-in");
+        assert_eq!(a.active().unwrap().session_token, "new");
+        a.set_active(None);
+        assert!(a.active().is_none(), "playing without an account");
+        a.set_active(Some("id:1".into()));
+        a.remove("id:1");
+        assert_eq!(a.active().unwrap().name(), "two", "removing the active one moves to the next");
+        a.remove("id:2");
+        assert!(a.active().is_none() && a.list.is_empty());
     }
 
     #[test]
