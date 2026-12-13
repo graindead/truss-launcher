@@ -88,7 +88,7 @@ get in touch and it will be.
 
 - [Clone Hero](https://clonehero.net), by its developers: the game, its GitHub releases, its
   official file lists and its sign-in.
-- [Truss](https://github.com/graindead/truss): the themes, title bar and icon.
+- [Truss](https://github.com/graindead/truss): the themes, the title bar and the icon's style.
 
 Truss Launcher is licensed GPL-3.0 (see `LICENSE`).
 
