@@ -11,6 +11,7 @@ mod mods;
 mod releases;
 mod self_update;
 mod settings_copy;
+mod song_cache;
 mod style;
 mod taskbar_icon;
 mod themes;
@@ -199,6 +200,8 @@ struct App {
     copy_songs: bool,
     /// When settings were last copied into an install (by key), so its button says Copied for a moment.
     copied_at: HashMap<String, Instant>,
+    /// Song caches being made, by install key: songs done of how many.
+    cache_jobs: HashMap<String, (usize, usize)>,
     /// FST's releases (`None` while loading).
     mods: Option<Result<mods::Catalog, String>>,
     /// FST downloads in progress, by install key.
@@ -305,6 +308,11 @@ enum Message {
     ModOn(String, bool),
     ModRemove(String),
     ModPage,
+    /// Makes a 4080 install's song cache from the default install's (by key).
+    ConvertSongCache(String),
+    /// A song cache being made for an install (by key); `true` when Play waits for it.
+    SongCache(String, bool, CacheEvent),
+    SetAutoSongCache(bool),
     StartRename(String),
     RenameInput(String),
     SaveRename,
@@ -358,6 +366,7 @@ impl App {
             copy_from: HashMap::new(),
             copy_songs: false,
             copied_at: HashMap::new(),
+            cache_jobs: HashMap::new(),
             mods: None,
             mod_jobs: HashMap::new(),
         };
@@ -721,6 +730,9 @@ impl App {
                     }
                     self.save();
                     self.reload();
+                    if let Some(note) = self.give_own_cache(&k) {
+                        self.status = Some(Status::Info(note));
+                    }
                 }
                 let d = self.downloads.entry(tag).or_insert(Download { state: e.clone(), handle: None });
                 d.state = e;
@@ -830,22 +842,58 @@ impl App {
                 self.page = Page::Install;
             }
             Message::Play(k) => {
-                let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
-                let (exe, dir) = (i.exe.clone(), i.dir.clone());
-                let mut args = Vec::new();
-                if let Some(s) = self.accounts.active() {
-                    args.push("--lbsToken".to_string());
-                    args.push(s.game_token().to_string());
+                // Not while its song list is being made.
+                if self.running.is_some() || self.cache_jobs.contains_key(&k) {
+                    return Task::none();
                 }
-                args.extend(installs::split_args(self.store.installs.get(&k).map_or("", |p| p.args.as_str())));
-                self.running = Some(k.clone());
-                self.status = None;
-                let game = Task::perform(play(exe, dir, args), move |r| Message::Exited(k, r));
-                if self.accounts.active().is_none() {
-                    return game;
+                let note = self.give_own_cache(&k);
+                if self.store.auto_song_cache
+                    && let Some((src, dest, folders)) = self.song_cache_job(&k)
+                    && song_cache::out_of_date(&src, &dest)
+                {
+                    // Shown as running while the cache is made, so Play can't be pressed twice.
+                    self.running = Some(k.clone());
+                    self.cache_jobs.insert(k.clone(), (0, 0));
+                    let after = Task::run(convert_song_cache(src, dest, folders), move |e| Message::SongCache(k.clone(), true, e));
+                    self.status = note.map(Status::Info);
+                    return after;
                 }
-                let check = Task::perform(account::game_loaded_account(std::time::SystemTime::now()), Message::GameSignedIn);
-                return Task::batch([game, check]);
+                let task = self.launch(k);
+                self.status = note.map(Status::Info).or(self.status.take());
+                return task;
+            }
+            Message::ConvertSongCache(k) => {
+                if self.cache_jobs.contains_key(&k) {
+                    return Task::none();
+                }
+                let Some((src, dest, folders)) = self.song_cache_job(&k) else { return Task::none() };
+                self.cache_jobs.insert(k.clone(), (0, 0));
+                return Task::run(convert_song_cache(src, dest, folders), move |e| Message::SongCache(k.clone(), false, e));
+            }
+            Message::SongCache(k, _, CacheEvent::Progress(done, total)) => {
+                self.cache_jobs.insert(k, (done, total));
+            }
+            Message::SongCache(k, play_after, CacheEvent::Done(r)) => {
+                self.cache_jobs.remove(&k);
+                if play_after {
+                    self.running = None;
+                    let task = self.launch(k);
+                    if let Err(e) = r {
+                        self.status = Some(Status::Error(format!("Couldn't make the song list from your default install's, so 4080 may rescan: {e}")));
+                    }
+                    return task;
+                }
+                match r {
+                    Ok(m) => {
+                        self.copied_at.insert(format!("cache:{k}"), Instant::now());
+                        self.status = Some(Status::Info(m));
+                    }
+                    Err(e) => self.status = Some(Status::Error(format!("Couldn't make the song list: {e}"))),
+                }
+            }
+            Message::SetAutoSongCache(on) => {
+                self.store.auto_song_cache = on;
+                self.save();
             }
             Message::Exited(k, r) => {
                 self.running = None;
@@ -1366,10 +1414,33 @@ impl App {
         column![
             text("Settings").size(22).font(BOLD),
             section("Appearance", theme_col),
+            section("Clone Hero 1.0.0.4080", self.auto_song_cache_view()),
             section("Truss Launcher", about),
         ]
         .spacing(16)
         .padding([4, 8])
+        .into()
+    }
+
+    fn auto_song_cache_view(&self) -> Element<'_, Message> {
+        let on = self.store.auto_song_cache;
+        let pick = |label: &'static str, chosen: bool, m: Message| button(text(label).size(13)).padding([5, 12]).style(style::choice(chosen)).on_press(m);
+        column![
+            row![
+                text("Make its song list before playing").size(13),
+                space().width(Length::Fill),
+                pick("On", on, Message::SetAutoSongCache(true)),
+                pick("Off", !on, Message::SetAutoSongCache(false)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            hint(if on {
+                "On: when you play a 4080 install, its song cache is made from your default install's first (if that has changed), so it doesn't rescan your songs."
+            } else {
+                "Off: 4080 install pages have a button to make the song list from your default install's when you want."
+            }),
+        ]
+        .spacing(6)
         .into()
     }
 
@@ -1608,7 +1679,13 @@ impl App {
         facts.extend(i.channel.iter().chain(&i.tag).cloned());
         facts.push(if i.portable { "portable" } else { "normal install" }.into());
         facts.push(if i.official { "from the official launcher" } else { "added by you" }.into());
-        let play_label = if self.running.as_deref() == Some(k.as_str()) { "Running…" } else { "Play" };
+        let play_label = if self.cache_jobs.contains_key(k) {
+            "Preparing…"
+        } else if self.running.as_deref() == Some(k.as_str()) {
+            "Running…"
+        } else {
+            "Play"
+        };
         let play = button(text(play_label).size(15).font(BOLD))
             .padding([10, 30])
             .style(button::primary)
@@ -1730,11 +1807,111 @@ impl App {
         if !i.exists {
             col = col.push(text(format!("{} isn't in this folder any more.", installs::EXE)).size(13).style(style::warn_text));
         }
-        col = col.push(stats).push(options).push(self.songs_view(i)).push(self.mods_view(i)).push(self.copy_settings_view(i)).push(check).push(keep);
+        col = col.push(stats).push(options).push(self.songs_view(i)).push(self.song_cache_view(i)).push(self.mods_view(i)).push(self.copy_settings_view(i)).push(check).push(keep);
         if !i.backups.is_empty() {
             col = col.push(section("Undo an update", self.backups_view(i)));
         }
         col.push(footer).into()
+    }
+
+    /// The install the header's Play button starts.
+    fn default_install(&self) -> Option<&Install> {
+        self.store.default.as_deref().and_then(|d| self.find(d))
+    }
+
+    /// Where an install's song cache is.
+    fn cache_path(i: &Install) -> Option<PathBuf> {
+        let settings = settings_copy::data_dir(&i.dir, i.portable)?;
+        Some(song_cache::data_folder(&i.dir, i.version.as_deref())?.join(song_cache::cache_name(&settings)))
+    }
+
+    /// For a 4080 install: the default install's 1.1 cache, the 4080 cache to write, and the
+    /// 4080 install's songs folders. `None` when there's nothing to make it from.
+    fn song_cache_job(&self, k: &str) -> Option<(PathBuf, PathBuf, Vec<String>)> {
+        let i = self.find(k).filter(|i| song_cache::is_4080(i.version.as_deref()))?;
+        let d = self.default_install().filter(|d| d.key != i.key && song_cache::is_11(d.version.as_deref()))?;
+        let (src, dest) = (Self::cache_path(d)?, Self::cache_path(i)?);
+        if !src.is_file() || installs::key(&src) == installs::key(&dest) {
+            return None;
+        }
+        let folders = settings_copy::data_dir(&i.dir, i.portable).map(|s| settings_copy::songs_folders(&s)).unwrap_or_default();
+        Some((src, dest, folders))
+    }
+
+    /// Gives an install other than the default its own song cache file, if it shares the
+    /// default's (same data folder, same file name, settings of its own). Says what it did.
+    fn give_own_cache(&self, k: &str) -> Option<String> {
+        let i = self.find(k)?;
+        let d = self.default_install().filter(|d| d.key != i.key)?;
+        let (mine, theirs) = (settings_copy::data_dir(&i.dir, i.portable)?, settings_copy::data_dir(&d.dir, d.portable)?);
+        if installs::key(&mine) == installs::key(&theirs) {
+            return None; // shared settings: there's only one cache name to have
+        }
+        let folder = song_cache::data_folder(&i.dir, i.version.as_deref())?;
+        let cache_of = |x: &Install| Self::cache_path(x).map(|p| installs::key(&p));
+        if cache_of(i) != cache_of(d) {
+            return None;
+        }
+        // Names other installs in the same data folder use.
+        let taken: Vec<String> = self
+            .installs
+            .iter()
+            .filter(|o| song_cache::data_folder(&o.dir, o.version.as_deref()).is_some_and(|f| installs::key(&f) == installs::key(&folder)))
+            .filter_map(|o| settings_copy::data_dir(&o.dir, o.portable).map(|s| song_cache::cache_name(&s)))
+            .collect();
+        let name = song_cache::free_name(&folder, &taken);
+        match song_cache::set_cache_name(&mine, &name) {
+            Ok(()) => Some(format!("{} now keeps its song list in {name}, so it doesn't overwrite {}'s.", i.label(), d.label())),
+            Err(_) => None,
+        }
+    }
+
+    /// Starts an install (by key).
+    fn launch(&mut self, k: String) -> Task<Message> {
+        let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
+        let (exe, dir) = (i.exe.clone(), i.dir.clone());
+        let mut args = Vec::new();
+        if let Some(s) = self.accounts.active() {
+            args.push("--lbsToken".to_string());
+            args.push(s.game_token().to_string());
+        }
+        args.extend(installs::split_args(self.store.installs.get(&k).map_or("", |p| p.args.as_str())));
+        self.running = Some(k.clone());
+        self.status = None;
+        let game = Task::perform(play(exe, dir, args), move |r| Message::Exited(k, r));
+        if self.accounts.active().is_none() {
+            return game;
+        }
+        let check = Task::perform(account::game_loaded_account(std::time::SystemTime::now()), Message::GameSignedIn);
+        return Task::batch([game, check]);
+    }
+
+    /// For 4080 installs: make the song list from the default install's (unless that's automatic).
+    fn song_cache_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let k = &i.key;
+        // While a song list is being made the bar shows, even when that's automatic.
+        if let Some(&(done, total)) = self.cache_jobs.get(k) {
+            let pct = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+            let label = if total == 0 { "Reading the song list…".to_string() } else { format!("Making the song list… {done} of {total} songs") };
+            return section("Song cache", column![text(label).size(13), progress_bar(0.0..=1.0, pct).girth(6)].spacing(8));
+        }
+        if self.store.auto_song_cache {
+            return column![].into();
+        }
+        let Some((src, dest, _)) = self.song_cache_job(k) else { return column![].into() };
+        let state = if song_cache::format(&dest) != Some(song_cache::FORMAT_4080) {
+            "Its song list isn't one this version can read, so it rescans your songs when it starts."
+        } else if song_cache::out_of_date(&src, &dest) {
+            "Your default install's song list has changed since this one was made."
+        } else {
+            "Up to date with your default install's song list."
+        };
+        let button = if self.copied_at.get(&format!("cache:{k}")).is_some_and(|t| t.elapsed() < COPIED_FOR) {
+            small_owned("Done ✓".into(), None)
+        } else {
+            small("Convert song cache", self.running.is_none().then(|| Message::ConvertSongCache(k.clone())))
+        };
+        section("Song cache", row![column![hint(state)].width(Length::Fill), button].spacing(8).align_y(Alignment::Center))
     }
 
     /// FST for this install.
@@ -2058,6 +2235,37 @@ async fn play(exe: PathBuf, dir: PathBuf, args: Vec<String>) -> Result<u64, Stri
         .map_err(|e| format!("Couldn't start Clone Hero: {e}"))?;
     child.wait().await.map_err(|e| format!("Lost track of Clone Hero: {e}"))?;
     Ok(start.elapsed().as_secs())
+}
+
+#[derive(Debug, Clone)]
+enum CacheEvent {
+    /// Songs done of how many.
+    Progress(usize, usize),
+    Done(Result<String, String>),
+}
+
+/// Makes a 4080 song cache from a 1.1 one, off the UI thread, saying how far it's got.
+fn convert_song_cache(src: PathBuf, dest: PathBuf, folders: Vec<String>) -> impl futures::Stream<Item = CacheEvent> {
+    iced::stream::channel(16, async move |mut tx: futures::channel::mpsc::Sender<CacheEvent>| {
+        use futures::SinkExt;
+        let progress = tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            song_cache::convert_file(&src, &dest, &folders, &|done, total| {
+                let _ = progress.clone().try_send(CacheEvent::Progress(done, total));
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map(|done| {
+            let left = match done.left_out {
+                0 => String::new(),
+                n => format!(" ({n} left out: .sng songs, 1.1's built-in songs and songs outside this version's folders)"),
+            };
+            format!("Song list made with {} songs{left} ✓ The old one is kept as a .bak.", done.songs)
+        });
+        let _ = tx.send(CacheEvent::Done(result)).await;
+    })
 }
 
 async fn pick_folder(title: &'static str) -> Option<PathBuf> {

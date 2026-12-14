@@ -23,6 +23,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Downloading builds from Clone Hero's GitHub releases: checked against GitHub's SHA-256, unzipped.
 sha2 = "0.10"
+# The song list checksum in a Clone Hero song cache (song_cache.rs).
+md5 = { package = "md-5", version = "0.10" }
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64"] }
 # Comparing an install's files with an update's (zips store each file's CRC-32).
 crc32fast = "1"

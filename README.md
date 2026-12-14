@@ -58,6 +58,12 @@ install with one click: the release for that install's version, checked against 
 SHA-256. Update it, turn it off without deleting it, or remove it. A `winhttp.dll` that isn't FST
 is never touched.
 
+**Clone Hero 1.0.0.4080 without rescans.** 4080 can't read a 1.1 song cache, so switching
+between them meant a full rescan. Convert song cache on a 4080 install's page (or turn it on in
+Settings to happen before Play) makes 4080's cache from your default install's: same songs, same
+checksums, nothing rescanned. Installs other than the default also get a song cache file of their
+own, so they don't overwrite the default's.
+
 **Check and copy.** Check an install's files against the official file list for its version,
 or copy a version's game files into a folder of their own.
 
@@ -85,6 +91,9 @@ light.
 - In an install's settings folder (`PlayerData`, or `Documents\Clone Hero` for normal installs):
   `settings.ini` and `profiles.ini` when you change songs folders or copy settings, and a
   `.truss-launcher` folder with the last copy's backup and the songs folders you've turned off.
+- Clone Hero's data folder (`%USERPROFILE%\AppData\LocalLow\srylain Inc_\Clone Hero`): a 4080
+  install's song cache when you convert it, with the old one kept as `.bak`; and `cache_file` in an
+  install's settings.ini when it needs a song cache file of its own.
 - Next to `Clone Hero.exe`, only when you ask: FST's `winhttp.dll` (or `winhttp.dll.off` while
   it's turned off).
 - "Remove from list" only hides an install; nothing is deleted.

@@ -139,6 +139,8 @@ pub struct Store {
     pub install_normal: bool,
     /// The theme's name; none is the first (Rust).
     pub theme: Option<String>,
+    /// Before Clone Hero 1.0.0.4080 starts, its song cache is made from the default install's.
+    pub auto_song_cache: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
