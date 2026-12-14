@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.0
+
+- The window reopens where you left it: its size, place, maximized state and tab.
+- Converting a song cache for 4080 is much faster: only songs that changed since the last conversion have their song.ini read, and those on several threads.
+- Less explanation text on the pages.
+- The Installs and News lists: the scrollbar no longer covers the selected row's edge, and the list's border isn't cut off at the bottom.
+
 ## v0.5.0
 
 - Gallery tab: every install's Clone Hero screenshots, newest first, with cached thumbnails and a song search. Click one to enlarge it (arrow keys step through, Esc goes back); right-click, or Copy, puts it on the clipboard to paste into Discord, a chat or an image editor.
