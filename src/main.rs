@@ -1206,7 +1206,8 @@ impl App {
         };
 
         let mut page = column![].spacing(12).height(Length::Fill).padding(iced::Padding { top: 8.0, right: 16.0, bottom: 0.0, left: 16.0 });
-        if let Some(banner) = self.self_update_view() {
+        // On Settings, the update shows in its own section instead.
+        if let Some(banner) = self.self_update_view().filter(|_| self.page != Page::Settings) {
             page = page.push(banner);
         }
         page = page.push(content);
@@ -1320,15 +1321,8 @@ impl App {
     fn self_update_view(&self) -> Option<Element<'_, Message>> {
         let quiet = |label: &'static str, m: Option<Message>| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(m);
         let line: Element<'_, Message> = match &self.self_update {
-            SelfUpdate::Idle | SelfUpdate::Checking { manual: false } => return None,
-            SelfUpdate::Checking { manual: true } => hint("Checking for a newer Truss Launcher…"),
-            SelfUpdate::UpToDate => row![
-                text(format!("Truss Launcher {} is up to date.", self_update::current_version())).size(13).style(style::good_text),
-                space().width(Length::Fill),
-                quiet("OK", Some(Message::DismissSelfUpdate)),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
+            // A check from Settings answers there; nothing to say up here.
+            SelfUpdate::Idle | SelfUpdate::Checking { .. } | SelfUpdate::UpToDate => return None,
             SelfUpdate::Failed(e) => row![
                 text(format!("Couldn't update Truss Launcher: {e}")).size(13).style(style::bad_text),
                 space().width(Length::Fill),
@@ -1367,6 +1361,48 @@ impl App {
         Some(container(line).padding([10, 14]).width(Length::Fill).style(style::panel).into())
     }
 
+    /// The Settings page's Truss Launcher section: the version, Check for updates, and what the
+    /// check found, all in one place (the banner isn't shown on this page).
+    fn self_update_settings(&self) -> Element<'_, Message> {
+        let current = self_update::current_version();
+        let check = |label: &'static str, enabled: bool| small(label, enabled.then_some(Message::CheckSelfUpdate));
+        let primary = |label: String, m: Option<Message>| button(text(label).size(13)).padding([6, 14]).style(button::primary).on_press_maybe(m);
+        let mut top = row![text(format!("Truss Launcher {current}")).size(13), space().width(Length::Fill)].spacing(8).align_y(Alignment::Center);
+        let mut below: Option<Element<'_, Message>> = None;
+        match &self.self_update {
+            SelfUpdate::Idle | SelfUpdate::Checking { manual: false } => top = top.push(check("Check for updates", !matches!(self.self_update, SelfUpdate::Checking { .. }))),
+            SelfUpdate::Checking { manual: true } => top = top.push(text("Checking…").size(13).style(style::muted_text)).push(check("Check for updates", false)),
+            SelfUpdate::UpToDate => top = top.push(text("Up to date ✓").size(13).style(style::good_text)).push(check("Check again", true)),
+            SelfUpdate::Failed(e) => {
+                top = top.push(check("Try again", true));
+                below = Some(text(format!("Couldn't update: {e}")).size(12).style(style::bad_text).into());
+            }
+            SelfUpdate::Available(rel) => {
+                top = top
+                    .push(text(format!("{} is out", rel.version)).size(13).font(BOLD))
+                    .push(button(text("What's new").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::OpenReleasePage(rel.page_url.clone())))
+                    .push(primary(format!("Update to {}", rel.version), Some(Message::InstallSelfUpdate)));
+            }
+            SelfUpdate::Installing(rel, p) => {
+                top = top.push(text(format!("Downloading {}…", rel.version)).size(13).style(style::muted_text));
+                below = Some(progress_bar(0.0..=1.0, *p).girth(6).into());
+            }
+            SelfUpdate::Ready(v) => {
+                let busy = self.busy_reason();
+                top = top.push(text(format!("{v} is installed")).size(13).style(style::good_text));
+                if let Some(why) = busy {
+                    top = top.push(text(why).size(12).style(style::muted_text));
+                }
+                top = top.push(primary("Restart".into(), busy.is_none().then_some(Message::RestartForUpdate)));
+            }
+        }
+        let mut c = column![top].spacing(6);
+        if let Some(b) = below {
+            c = c.push(b);
+        }
+        c.push(hint("It checks for a newer version each time it starts, and asks before updating.")).into()
+    }
+
     fn settings_view(&self) -> Element<'_, Message> {
         let current = self.theme.to_string();
         let swatches = |list: Vec<Theme>| -> Element<'_, Message> {
@@ -1399,17 +1435,7 @@ impl App {
             theme_col = theme_col.push(hint("Themes made in Truss's Tools > Themes use their six main colours here; their icon on the taskbar stays the main one."));
         }
 
-        let checking = matches!(self.self_update, SelfUpdate::Checking { .. } | SelfUpdate::Installing(..));
-        let about = column![
-            row![
-                text(format!("Truss Launcher {}", self_update::current_version())).size(13),
-                space().width(Length::Fill),
-                small("Check for updates", (!checking).then_some(Message::CheckSelfUpdate)),
-            ]
-            .align_y(Alignment::Center),
-            hint("It checks for a newer version each time it starts, and asks before updating."),
-        ]
-        .spacing(6);
+        let about = self.self_update_settings();
 
         column![
             text("Settings").size(22).font(BOLD),

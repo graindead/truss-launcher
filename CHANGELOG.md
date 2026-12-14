@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Check for updates on Settings answers right next to the button (checking, up to date, update, download progress, restart), and the banner at the top isn't shown on Settings.
+
 ## v0.3.0
 
 - Convert song cache: a 4080 install can use your default 1.1 install's song cache, so Clone Hero 1.0.0.4080 doesn't rescan your songs. A button on 4080 install pages, with a progress bar, or automatic before Play (Settings > Clone Hero 1.0.0.4080, which hides the button). The old cache is kept as a .bak.
