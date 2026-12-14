@@ -64,6 +64,10 @@ Settings to happen before Play) makes 4080's cache from your default install's: 
 checksums, nothing rescanned. Installs other than the default also get a song cache file of their
 own, so they don't overwrite the default's.
 
+**News.** Clone Hero's news in its own tab, from the same feed the official launcher reads
+(`clonehero.net/json/news-full.json`). It's loaded when you first
+open the tab and again only when you press Reload. Pictures and videos open on clonehero.net.
+
 **Check and copy.** Check an install's files against the official file list for its version,
 or copy a version's game files into a folder of their own.
 
@@ -113,6 +117,10 @@ get in touch and it will be.
 - [Clone Hero](https://clonehero.net), by its developers: the game, its GitHub releases, its
   official file lists and its sign-in.
 - [Truss](https://github.com/graindead/truss): the themes, the title bar and the icon's style.
+- [Faster Scanning Thing](https://github.com/graindead/faster-scanning-thing): the FST mod installed
+  from an install's page.
+- Built with iced, tokio, reqwest, rustls, serde, BLAKE3, RustCrypto, zip, sevenz-rust2, unrar
+  (RARLAB's UnRAR), zstd, image, rfd and windows-rs, among others; Settings > Credits links them all.
 
 Truss Launcher is licensed GPL-3.0 (see `LICENSE`).
 

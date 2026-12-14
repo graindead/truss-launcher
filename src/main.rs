@@ -8,6 +8,7 @@ mod icon_paint;
 mod installer;
 mod installs;
 mod mods;
+mod news;
 mod releases;
 mod self_update;
 mod settings_copy;
@@ -104,6 +105,7 @@ fn frame_task(theme: &Theme) -> Task<Message> {
 enum Page {
     Install,
     Versions,
+    News,
     Settings,
 }
 
@@ -200,6 +202,10 @@ struct App {
     copy_songs: bool,
     /// When settings were last copied into an install (by key), so its button says Copied for a moment.
     copied_at: HashMap<String, Instant>,
+    /// Clone Hero's news (`None` until the News tab is first opened, then while loading).
+    news: Option<Result<Vec<news::Post>, String>>,
+    news_loading: bool,
+    news_selected: usize,
     /// Song caches being made, by install key: songs done of how many.
     cache_jobs: HashMap<String, (usize, usize)>,
     /// FST's releases (`None` while loading).
@@ -308,6 +314,15 @@ enum Message {
     ModOn(String, bool),
     ModRemove(String),
     ModPage,
+    ShowNews,
+    LoadNews,
+    NewsLoaded(Result<Vec<news::Post>, String>),
+    /// A post on the News tab, by its place in the list.
+    SelectNews(usize),
+    /// A link in a news post (always an https or http page).
+    OpenNewsLink(String),
+    /// A page from Settings > Credits (only the links written there).
+    OpenCredit(&'static str),
     /// Makes a 4080 install's song cache from the default install's (by key).
     ConvertSongCache(String),
     /// A song cache being made for an install (by key); `true` when Play waits for it.
@@ -367,6 +382,9 @@ impl App {
             copy_songs: false,
             copied_at: HashMap::new(),
             cache_jobs: HashMap::new(),
+            news: None,
+            news_loading: false,
+            news_selected: 0,
             mods: None,
             mod_jobs: HashMap::new(),
         };
@@ -420,6 +438,7 @@ impl App {
         row![
             tab("Installs", Page::Install, Message::ShowInstalls),
             tab("Download", Page::Versions, Message::ShowVersions),
+            tab("News", Page::News, Message::ShowNews),
             tab("Settings", Page::Settings, Message::ShowSettings),
         ]
         .height(Length::Fill)
@@ -668,6 +687,39 @@ impl App {
             Message::TitleBar(m) => return self.title_bar.update(m),
             Message::WindowResized => return title_bar::TitleBar::check_maximized().map(Message::TitleBar),
             Message::ShowSettings => self.page = Page::Settings,
+            Message::ShowNews => {
+                self.page = Page::News;
+                // Fetched once, the first time the tab opens; Reload fetches again.
+                if self.news.is_none() && !self.news_loading {
+                    self.news_loading = true;
+                    return Task::perform(news::load(), Message::NewsLoaded);
+                }
+            }
+            Message::LoadNews => {
+                if !self.news_loading {
+                    self.news_loading = true;
+                    return Task::perform(news::load(), Message::NewsLoaded);
+                }
+            }
+            Message::NewsLoaded(r) => {
+                self.news_loading = false;
+                // A failed reload keeps the posts already shown.
+                match (&r, &self.news) {
+                    (Err(e), Some(Ok(_))) => self.status = Some(Status::Error(e.clone())),
+                    _ => {
+                        self.news = Some(r);
+                        self.news_selected = 0;
+                    }
+                }
+            }
+            Message::SelectNews(n) => self.news_selected = n,
+            Message::OpenNewsLink(url) => {
+                if (url.starts_with("https://") || url.starts_with("http://"))
+                    && let Err(e) = open::that(&url)
+                {
+                    self.status = Some(Status::Error(format!("Couldn't open the link: {e}")));
+                }
+            }
             Message::ShowPtb(ptb) => self.show_ptb = ptb,
             Message::ThemePicked(name) => {
                 let theme = theme_by_name(Some(&name), &self.truss_themes);
@@ -1056,6 +1108,11 @@ impl App {
                     Err(e) => Status::Error(e),
                 });
             }
+            Message::OpenCredit(url) => {
+                if let Err(e) = open::that(url) {
+                    self.status = Some(Status::Error(format!("Couldn't open {url}: {e}")));
+                }
+            }
             Message::ModPage => {
                 if let Err(e) = open::that(mods::PAGE) {
                     self.status = Some(Status::Error(format!("Couldn't open FST's page: {e}")));
@@ -1179,6 +1236,7 @@ impl App {
         let content: Element<'_, Message> = match self.page {
             Page::Versions => pane(self.versions_view()),
             Page::Settings => pane(self.settings_view()),
+            Page::News => self.news_view(),
             Page::Install => {
                 let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
                 let list_head = row![
@@ -1442,6 +1500,7 @@ impl App {
             section("Appearance", theme_col),
             section("Clone Hero 1.0.0.4080", self.auto_song_cache_view()),
             section("Truss Launcher", about),
+            section("Credits", credits_view()),
         ]
         .spacing(16)
         .padding([4, 8])
@@ -1661,6 +1720,109 @@ impl App {
         }
     }
 
+    /// The News tab: posts on the left, the one picked on the right.
+    fn news_view(&self) -> Element<'_, Message> {
+        let quiet = |label: &'static str, m: Option<Message>| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(m);
+        let head = row![
+            text("News").size(12).font(BOLD).style(style::muted_text),
+            space().width(Length::Fill),
+            quiet(if self.news_loading { "Loading…" } else { "Reload" }, (!self.news_loading).then_some(Message::LoadNews)),
+        ]
+        .align_y(Alignment::Center)
+        .padding(iced::Padding { top: 4.0, right: 4.0, bottom: 0.0, left: 12.0 });
+        let posts = match &self.news {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                return pane(
+                    column![
+                        text("Couldn't load the news").size(16).font(BOLD),
+                        hint(e.clone()),
+                        small(if self.news_loading { "Loading…" } else { "Try again" }, (!self.news_loading).then_some(Message::LoadNews)),
+                    ]
+                    .spacing(8)
+                    .into(),
+                );
+            }
+            None => return pane(hint("Loading Clone Hero's news…")),
+        };
+        let list = Column::with_children(posts.iter().enumerate().map(|(n, p)| {
+            button(column![text(p.title.as_str()).size(13).font(BOLD), text(nice_date(&p.date)).size(11).style(style::muted_text)].spacing(2))
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(style::list_item(n == self.news_selected))
+                .on_press(Message::SelectNews(n))
+                .into()
+        }))
+        .spacing(4)
+        .padding(iced::Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 });
+        let sidebar = container(column![head, scrollable(list).height(Length::Fill)].spacing(4)).width(280).height(Length::Fill).style(style::panel);
+        let detail: Element<'_, Message> = match posts.get(self.news_selected) {
+            Some(p) => self.news_post(p),
+            None => hint("There's no news right now."),
+        };
+        row![sidebar, pane(detail)].spacing(20).into()
+    }
+
+    fn news_post<'a>(&self, p: &'a news::Post) -> Element<'a, Message> {
+        let accent = style::accent(&self.theme);
+        let code_bg = Some(iced::Background::Color(iced::Color { a: 0.12, ..style::fg(&self.theme) }));
+        let spans_of = |spans: &'a [news::Span], size: u32, bold: bool| -> Element<'a, Message> {
+            let v: Vec<iced::widget::text::Span<'a, String>> = spans
+                .iter()
+                .map(|s| {
+                    let font = Font {
+                        weight: if s.bold || bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
+                        style: if s.italic { iced::font::Style::Italic } else { iced::font::Style::Normal },
+                        family: if s.code { iced::font::Family::Monospace } else { iced::font::Family::SansSerif },
+                        ..Font::DEFAULT
+                    };
+                    let mut sp = iced::widget::span(s.text.as_str()).font(font).strikethrough(s.strike);
+                    if s.code {
+                        sp = sp.background_maybe(code_bg);
+                    }
+                    if let Some(url) = &s.link {
+                        sp = sp.link(url.clone()).color(accent).underline(true);
+                    }
+                    sp
+                })
+                .collect();
+            iced::widget::rich_text(v).size(size).on_link_click(Message::OpenNewsLink).into()
+        };
+        let mut col = column![
+            row![
+                column![text(p.title.as_str()).size(22).font(BOLD), text(nice_date(&p.date)).size(12).style(style::muted_text)].spacing(4).width(Length::Fill),
+                small("Open on clonehero.net", Some(Message::OpenNewsLink(p.url.clone()))),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Start),
+        ]
+        .spacing(10)
+        .padding([4, 8]);
+        for b in &p.blocks {
+            col = col.push(match b {
+                news::Block::Heading(n, s) => {
+                    let size = match n {
+                        1 => 19,
+                        2 => 17,
+                        _ => 15,
+                    };
+                    container(spans_of(s, size, true)).padding(iced::Padding { top: 6.0, ..Default::default() }).into()
+                }
+                news::Block::Paragraph(s) => spans_of(s, 14, false),
+                news::Block::Item(depth, s) => row![
+                    space().width(Length::Fixed(14.0 * f32::from(*depth - 1))),
+                    text(if *depth > 1 { "◦" } else { "•" }).size(14),
+                    spans_of(s, 14, false)
+                ]
+                .spacing(8)
+                .into(),
+                news::Block::Rule => iced::widget::rule::horizontal(1).into(),
+                news::Block::Note(n) => text(n.as_str()).size(12).style(style::muted_text).into(),
+            });
+        }
+        col.into()
+    }
+
     fn list_row<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
         let selected = self.page == Page::Install && self.selected.as_deref() == Some(i.key.as_str());
         let mut top = row![text(i.label()).size(14).font(BOLD)]
@@ -1833,7 +1995,12 @@ impl App {
         if !i.exists {
             col = col.push(text(format!("{} isn't in this folder any more.", installs::EXE)).size(13).style(style::warn_text));
         }
-        col = col.push(stats).push(options).push(self.songs_view(i)).push(self.song_cache_view(i)).push(self.mods_view(i)).push(self.copy_settings_view(i)).push(check).push(keep);
+        col = col.push(stats).push(options).push(self.songs_view(i));
+        // Only on 4080 installs, and not when that's automatic: no empty space otherwise.
+        if let Some(sc) = self.song_cache_view(i) {
+            col = col.push(sc);
+        }
+        col = col.push(self.mods_view(i)).push(self.copy_settings_view(i)).push(check).push(keep);
         if !i.backups.is_empty() {
             col = col.push(section("Undo an update", self.backups_view(i)));
         }
@@ -1913,18 +2080,18 @@ impl App {
     }
 
     /// For 4080 installs: make the song list from the default install's (unless that's automatic).
-    fn song_cache_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+    fn song_cache_view<'a>(&'a self, i: &'a Install) -> Option<Element<'a, Message>> {
         let k = &i.key;
         // While a song list is being made the bar shows, even when that's automatic.
         if let Some(&(done, total)) = self.cache_jobs.get(k) {
             let pct = if total == 0 { 0.0 } else { done as f32 / total as f32 };
             let label = if total == 0 { "Reading the song list…".to_string() } else { format!("Making the song list… {done} of {total} songs") };
-            return section("Song cache", column![text(label).size(13), progress_bar(0.0..=1.0, pct).girth(6)].spacing(8));
+            return Some(section("Song cache", column![text(label).size(13), progress_bar(0.0..=1.0, pct).girth(6)].spacing(8)));
         }
         if self.store.auto_song_cache {
-            return column![].into();
+            return None;
         }
-        let Some((src, dest, _)) = self.song_cache_job(k) else { return column![].into() };
+        let Some((src, dest, _)) = self.song_cache_job(k) else { return None };
         let state = if song_cache::format(&dest) != Some(song_cache::FORMAT_4080) {
             "Its song list isn't one this version can read, so it rescans your songs when it starts."
         } else if song_cache::out_of_date(&src, &dest) {
@@ -1937,7 +2104,7 @@ impl App {
         } else {
             small("Convert song cache", self.running.is_none().then(|| Message::ConvertSongCache(k.clone())))
         };
-        section("Song cache", row![column![hint(state)].width(Length::Fill), button].spacing(8).align_y(Alignment::Center))
+        Some(section("Song cache", row![column![hint(state)].width(Length::Fill), button].spacing(8).align_y(Alignment::Center)))
     }
 
     /// FST for this install.
@@ -2268,6 +2435,79 @@ enum CacheEvent {
     /// Songs done of how many.
     Progress(usize, usize),
     Done(Result<String, String>),
+}
+
+/// "2026-12-10" → "10 Dec 2026".
+fn nice_date(d: &str) -> String {
+    chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map(|x| x.format("%-d %b %Y").to_string()).unwrap_or_else(|_| d.to_string())
+}
+
+/// Settings > Credits: what Truss Launcher builds on, uses, or is made with.
+fn credits_view() -> Element<'static, Message> {
+    let link = |name: &'static str, url: &'static str| {
+        button(text(format!("{name} ↗")).size(13).wrapping(iced::widget::text::Wrapping::None))
+            .padding(0)
+            .style(|t: &Theme, st| button::Style {
+                background: None,
+                text_color: if matches!(st, button::Status::Hovered | button::Status::Pressed) { style::fg(t) } else { style::accent(t) },
+                ..Default::default()
+            })
+            .on_press(Message::OpenCredit(url))
+    };
+    let entry = |name: &'static str, url: &'static str, what: &'static str| -> Element<'static, Message> {
+        column![link(name, url), text(what).size(12).style(style::muted_text)].spacing(1).into()
+    };
+    let heading = |s: &'static str| -> Element<'static, Message> {
+        container(text(s).size(12).font(BOLD)).padding(iced::Padding { top: 6.0, ..Default::default() }).into()
+    };
+    let libraries: &[(&str, &str)] = &[
+        ("iced", "https://github.com/iced-rs/iced"),
+        ("tokio", "https://github.com/tokio-rs/tokio"),
+        ("futures", "https://github.com/rust-lang/futures-rs"),
+        ("reqwest", "https://github.com/seanmonstar/reqwest"),
+        ("rustls", "https://github.com/rustls/rustls"),
+        ("serde", "https://github.com/serde-rs/serde"),
+        ("serde_json", "https://github.com/serde-rs/json"),
+        ("BLAKE3", "https://github.com/BLAKE3-team/BLAKE3"),
+        ("RustCrypto hashes", "https://github.com/RustCrypto/hashes"),
+        ("crc32fast", "https://github.com/srijs/rust-crc32fast"),
+        ("base64", "https://github.com/marshallpierce/rust-base64"),
+        ("zip", "https://github.com/zip-rs/zip2"),
+        ("sevenz-rust2", "https://github.com/hasenbanck/sevenz-rust"),
+        ("unrar", "https://github.com/muja/unrar.rs"),
+        ("zstd", "https://github.com/gyscos/zstd-rs"),
+        ("image", "https://github.com/image-rs/image"),
+        ("rfd", "https://github.com/PolyMeilex/rfd"),
+        ("open", "https://github.com/Byron/open-rs"),
+        ("directories", "https://github.com/soc/directories-rs"),
+        ("chrono", "https://github.com/chronotope/chrono"),
+        ("windows-rs", "https://github.com/microsoft/windows-rs"),
+        ("windows-dpapi", "https://github.com/sheridans/windows-dpapi"),
+    ];
+    let libs = libraries.iter().fold(row![].spacing(12), |r, (n, u)| r.push(link(n, u))).wrap().vertical_spacing(6);
+
+    column![
+        heading("Clone Hero"),
+        entry(
+            "Clone Hero",
+            "https://clonehero.net",
+            "by srylain and the Clone Hero team. The game itself, its GitHub releases, its official file lists and installers, and its sign-in. Truss Launcher is unofficial and not affiliated with Clone Hero.",
+        ),
+        entry("Clone Hero releases", "https://github.com/clonehero-game/releases", "Every version on the Download tab, with its notes and checksums."),
+        heading("Mods"),
+        entry(
+            "Faster Scanning Thing",
+            "https://github.com/graindead/faster-scanning-thing",
+            "FST, the scan speed-up and F9 rescan mod installed from an install's page.",
+        ),
+        heading("From Truss"),
+        entry("Truss", "https://github.com/graindead/truss", "The themes, the title bar and the icon's style."),
+        heading("Built with"),
+        libs,
+        text("Each library under its own licence; .rar releases are opened with RARLAB's UnRAR, through unrar.").size(12).style(style::muted_text),
+    ]
+    .spacing(8)
+    .into()
 }
 
 /// Makes a 4080 song cache from a 1.1 one, off the UI thread, saying how far it's got.
