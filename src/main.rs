@@ -1362,7 +1362,7 @@ impl App {
                 .align_y(Alignment::Center)
                 .padding(iced::Padding { top: 4.0, right: 4.0, bottom: 0.0, left: 12.0 });
                 let list = Column::with_children(self.installs.iter().map(|i| self.list_row(i))).spacing(4).padding(iced::Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 });
-                let sidebar = container(column![list_head, scrollable(list).height(Length::Fill)].spacing(4)).width(280).height(Length::Fill).style(style::panel);
+                let sidebar = sidebar(list_head.into(), list.into());
                 let detail = match self.selected.as_deref().and_then(|k| self.find(k)) {
                     Some(i) => self.detail(i),
                     None => column![
@@ -2032,7 +2032,7 @@ impl App {
         }))
         .spacing(4)
         .padding(iced::Padding { top: 0.0, right: 6.0, bottom: 6.0, left: 6.0 });
-        let sidebar = container(column![head, scrollable(list).height(Length::Fill)].spacing(4)).width(280).height(Length::Fill).style(style::panel);
+        let sidebar = sidebar(head.into(), list.into());
         let detail: Element<'_, Message> = match posts.get(self.news_selected) {
             Some(p) => self.news_post(p),
             None => hint("There's no news right now."),
@@ -2869,6 +2869,15 @@ fn stat<'a>(label: &'a str, value: String) -> Element<'a, Message> {
 }
 
 /// A page's scrolling area: a slim scroll bar kept clear of the content, so nothing touches it.
+/// The list down the left of Installs and News: a heading and a scrolling list in a panel. The
+/// scrollbar has its own lane, so it never covers a row's edge, and the list stops inside the
+/// panel's border instead of drawing over it.
+fn sidebar<'a>(head: Element<'a, Message>, list: Element<'a, Message>) -> Element<'a, Message> {
+    use iced::widget::scrollable::{Direction, Scrollbar};
+    let list = scrollable(list).direction(Direction::Vertical(Scrollbar::new().width(6).scroller_width(6).spacing(2))).height(Length::Fill);
+    container(column![head, list].spacing(4)).padding(iced::Padding { top: 0.0, right: 2.0, bottom: 4.0, left: 0.0 }).width(280).height(Length::Fill).style(style::panel).into()
+}
+
 fn pane<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
     use iced::widget::scrollable::{Direction, Scrollbar};
     scrollable(container(content).padding(iced::Padding { bottom: 8.0, ..Default::default() }))
