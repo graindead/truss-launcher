@@ -68,6 +68,10 @@ own, so they don't overwrite the default's.
 (`clonehero.net/json/news-full.json`). It's loaded when you first
 open the tab and again only when you press Reload. Pictures and videos open on clonehero.net.
 
+**Gallery.** Your Clone Hero screenshots from every install in one grid, newest first, with a
+song search. Click one to see it big; right-click to copy it, ready to paste into Discord.
+Thumbnails are cached, and the screenshots themselves are only read.
+
 **Check and copy.** Check an install's files against the official file list for its version,
 or copy a version's game files into a folder of their own.
 
@@ -90,6 +94,7 @@ light.
 - The official launcher's files (`%APPDATA%\net.clonehero`) are only read, never written.
 - Truss Launcher's settings: `%APPDATA%\Truss Launcher\data\launcher.json`. The sign-ins,
   encrypted with Windows DPAPI: `accounts.dat` in the same folder.
+- Screenshot thumbnails: `%LOCALAPPDATA%\Truss Launcher\cache\thumbnails`.
 - Downloads in progress: `%LOCALAPPDATA%\Truss Launcher\cache`, deleted once installed.
 - Inside an install it updates: a `.truss-launcher` folder for staging files and the backups.
 - In an install's settings folder (`PlayerData`, or `Documents\Clone Hero` for normal installs):

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Gallery tab: every install's Clone Hero screenshots, newest first, with cached thumbnails and a song search. Click one to enlarge it (arrow keys step through, Esc goes back); right-click, or Copy, puts it on the clipboard to paste into Discord, a chat or an image editor.
+- Settings: Convert song cache before playing is a toggle switch.
+
 ## v0.4.0
 
 - News tab: Clone Hero's news, from the same feed as the official launcher. Posts with their headings, lists and links; Open on clonehero.net for pictures and videos. Loaded when the tab first opens, and on Reload.

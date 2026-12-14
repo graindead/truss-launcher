@@ -2,7 +2,9 @@
 //! Truss Launcher: a fast launcher for Clone Hero installs.
 
 mod account;
+mod clipboard;
 mod files;
+mod gallery;
 mod official;
 mod icon_paint;
 mod installer;
@@ -106,6 +108,7 @@ enum Page {
     Install,
     Versions,
     News,
+    Gallery,
     Settings,
 }
 
@@ -135,6 +138,8 @@ enum Status {
 const STATUS_HOLD: Duration = Duration::from_secs(4);
 const ERROR_HOLD: Duration = Duration::from_secs(10);
 const STATUS_FADE: Duration = Duration::from_millis(1500);
+/// Screenshots the Gallery grid shows at a time.
+const GALLERY_PAGE: usize = 48;
 /// How long the Copy settings button says Copied.
 const COPIED_FOR: Duration = Duration::from_secs(3);
 /// One line of 12 px text.
@@ -202,6 +207,15 @@ struct App {
     copy_songs: bool,
     /// When settings were last copied into an install (by key), so its button says Copied for a moment.
     copied_at: HashMap<String, Instant>,
+    /// Screenshots from every install, newest first (`None` until the Gallery tab is opened).
+    gallery: Option<Vec<gallery::Shot>>,
+    gallery_info: HashMap<PathBuf, Result<gallery::Info, String>>,
+    /// How many screenshots the grid shows (more on Show more).
+    gallery_shown: usize,
+    gallery_open: Option<usize>,
+    /// Gallery search: text in the song name.
+    gallery_search: String,
+    gallery_job: Option<iced::task::Handle>,
     /// Clone Hero's news (`None` until the News tab is first opened, then while loading).
     news: Option<Result<Vec<news::Post>, String>>,
     news_loading: bool,
@@ -315,6 +329,21 @@ enum Message {
     ModRemove(String),
     ModPage,
     ShowNews,
+    ShowGallery,
+    RefreshGallery,
+    GalleryReady(PathBuf, Result<gallery::Info, String>),
+    GalleryMore,
+    /// Enlarges a screenshot (by its place in the list).
+    OpenShot(usize),
+    CloseShot,
+    /// The previous (-1) or next (+1) screenshot while one is enlarged.
+    ShotStep(i32),
+    GallerySearch(String),
+    /// Copies a screenshot to the clipboard (right-click, or Copy).
+    CopyShot(PathBuf),
+    ShotCopied(Result<(), String>),
+    OpenShotFile(PathBuf),
+    ShowShotInFolder(PathBuf),
     LoadNews,
     NewsLoaded(Result<Vec<news::Post>, String>),
     /// A post on the News tab, by its place in the list.
@@ -382,6 +411,12 @@ impl App {
             copy_songs: false,
             copied_at: HashMap::new(),
             cache_jobs: HashMap::new(),
+            gallery: None,
+            gallery_info: HashMap::new(),
+            gallery_shown: GALLERY_PAGE,
+            gallery_open: None,
+            gallery_search: String::new(),
+            gallery_job: None,
             news: None,
             news_loading: false,
             news_selected: 0,
@@ -417,10 +452,17 @@ impl App {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        let resized = iced::event::listen_with(|e, _, _| match e {
+        let resized = iced::event::listen_with(|e, status, _| match e {
             iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::WindowResized),
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(k), .. }) if status == iced::event::Status::Ignored => match k {
+                iced::keyboard::key::Named::ArrowLeft => Some(Message::ShotStep(-1)),
+                iced::keyboard::key::Named::ArrowRight => Some(Message::ShotStep(1)),
+                iced::keyboard::key::Named::Escape => Some(Message::CloseShot),
+                _ => None,
+            },
             _ => None,
         });
+
         // Only while there's a status line: it's redrawn as it fades, then cleared.
         let fade = if self.status_since.is_some() || !self.copied_at.is_empty() {
             iced::time::every(Duration::from_millis(50)).map(|_| Message::StatusTick)
@@ -439,6 +481,7 @@ impl App {
             tab("Installs", Page::Install, Message::ShowInstalls),
             tab("Download", Page::Versions, Message::ShowVersions),
             tab("News", Page::News, Message::ShowNews),
+            tab("Gallery", Page::Gallery, Message::ShowGallery),
             tab("Settings", Page::Settings, Message::ShowSettings),
         ]
         .height(Length::Fill)
@@ -687,6 +730,75 @@ impl App {
             Message::TitleBar(m) => return self.title_bar.update(m),
             Message::WindowResized => return title_bar::TitleBar::check_maximized().map(Message::TitleBar),
             Message::ShowSettings => self.page = Page::Settings,
+            Message::ShowGallery => {
+                self.page = Page::Gallery;
+                if self.gallery.is_none() {
+                    return self.load_gallery();
+                }
+            }
+            Message::RefreshGallery => {
+                self.gallery_open = None;
+                return self.load_gallery();
+            }
+            Message::GalleryReady(path, info) => {
+                self.gallery_info.insert(path, info);
+            }
+            Message::GalleryMore => {
+                self.gallery_shown += GALLERY_PAGE;
+                return self.prepare_shown();
+            }
+            Message::OpenShot(n) => {
+                self.gallery_open = Some(n);
+                return self.prepare_shown();
+            }
+            Message::CloseShot => {
+                if self.page == Page::Gallery {
+                    self.gallery_open = None;
+                }
+            }
+            Message::ShotStep(d) => {
+                // Arrow keys only step through screenshots while one is enlarged on the Gallery tab.
+                if self.page != Page::Gallery {
+                    return Task::none();
+                }
+                let visible = self.gallery_visible();
+                if let Some(pos) = self.gallery_open.and_then(|n| visible.iter().position(|&v| v == n)) {
+                    let next = (pos as i64 + d as i64).clamp(0, visible.len().saturating_sub(1) as i64) as usize;
+                    self.gallery_open = Some(visible[next]);
+                    // Stepping past the shown ones shows more.
+                    if next >= self.gallery_shown {
+                        self.gallery_shown = next + 1;
+                    }
+                    return self.prepare_shown();
+                }
+            }
+            Message::CopyShot(p) => {
+                return Task::perform(
+                    async move { tokio::task::spawn_blocking(move || clipboard::copy_image(&p)).await.map_err(|e| e.to_string()).and_then(|r| r) },
+                    Message::ShotCopied,
+                );
+            }
+            Message::ShotCopied(r) => {
+                self.status = Some(match r {
+                    Ok(()) => Status::Info("Copied ✓ Paste it into Discord, a chat or an image editor.".into()),
+                    Err(e) => Status::Error(format!("Couldn't copy the screenshot: {e}")),
+                });
+            }
+            Message::GallerySearch(q) => {
+                self.gallery_search = q;
+                self.gallery_shown = GALLERY_PAGE;
+                return self.prepare_shown();
+            }
+            Message::OpenShotFile(p) => {
+                if let Err(e) = open::that(&p) {
+                    self.status = Some(Status::Error(format!("Couldn't open the screenshot: {e}")));
+                }
+            }
+            Message::ShowShotInFolder(p) => {
+                if let Err(e) = gallery::show_in_folder(&p) {
+                    self.status = Some(Status::Error(format!("Couldn't open the folder: {e}")));
+                }
+            }
             Message::ShowNews => {
                 self.page = Page::News;
                 // Fetched once, the first time the tab opens; Reload fetches again.
@@ -1237,6 +1349,7 @@ impl App {
             Page::Versions => pane(self.versions_view()),
             Page::Settings => pane(self.settings_view()),
             Page::News => self.news_view(),
+            Page::Gallery => self.gallery_view(),
             Page::Install => {
                 let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
                 let list_head = row![
@@ -1509,20 +1622,17 @@ impl App {
 
     fn auto_song_cache_view(&self) -> Element<'_, Message> {
         let on = self.store.auto_song_cache;
-        let pick = |label: &'static str, chosen: bool, m: Message| button(text(label).size(13)).padding([5, 12]).style(style::choice(chosen)).on_press(m);
         column![
             row![
-                text("Make its song list before playing").size(13),
-                space().width(Length::Fill),
-                pick("On", on, Message::SetAutoSongCache(true)),
-                pick("Off", !on, Message::SetAutoSongCache(false)),
+                text("Convert song cache before playing").size(13).width(Length::Fill),
+                iced::widget::toggler(on).on_toggle(Message::SetAutoSongCache).size(20),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
             hint(if on {
-                "On: when you play a 4080 install, its song cache is made from your default install's first (if that has changed), so it doesn't rescan your songs."
+                "Playing a 4080 install converts its song cache from your default install's first, if that has changed, so it doesn't rescan your songs."
             } else {
-                "Off: 4080 install pages have a button to make the song list from your default install's when you want."
+                "4080 install pages have a Convert song cache button for when you want it."
             }),
         ]
         .spacing(6)
@@ -1718,6 +1828,173 @@ impl App {
                     .into()
             }
         }
+    }
+
+    /// Lists every install's screenshots and starts on the thumbnails.
+    fn load_gallery(&mut self) -> Task<Message> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for i in &self.installs {
+            if let Some(d) = settings_copy::data_dir(&i.dir, i.portable).map(|d| d.join("Screenshots"))
+                && !folders.iter().any(|f| installs::key(f) == installs::key(&d))
+            {
+                folders.push(d);
+            }
+        }
+        self.gallery = Some(gallery::list(&folders));
+        self.gallery_shown = GALLERY_PAGE;
+        self.prepare_shown()
+    }
+
+    /// Makes the thumbnails the grid (and the enlarged screenshot) need, in the background.
+    fn prepare_shown(&mut self) -> Task<Message> {
+        let Some(list) = &self.gallery else { return Task::none() };
+        let mut todo: Vec<gallery::Shot> = Vec::new();
+        if let Some(s) = self.gallery_open.and_then(|n| list.get(n)) {
+            todo.push(s.clone());
+        }
+        todo.extend(self.gallery_visible().into_iter().take(self.gallery_shown).map(|n| list[n].clone()));
+        todo.retain(|s| !self.gallery_info.contains_key(&s.path));
+        todo.dedup_by(|a, b| a.path == b.path);
+        if let Some(h) = self.gallery_job.take() {
+            h.abort();
+        }
+        if todo.is_empty() {
+            return Task::none();
+        }
+        let (task, handle) = Task::run(gallery::prepare_all(todo), |(p, r)| Message::GalleryReady(p, r)).abortable();
+        self.gallery_job = Some(handle);
+        task
+    }
+
+    /// Whether a screenshot's song name has the search text in it.
+    fn gallery_matches(&self, s: &gallery::Shot) -> bool {
+        let q = self.gallery_search.trim().to_lowercase();
+        q.is_empty() || s.title().to_lowercase().contains(&q)
+    }
+
+    /// The screenshots the grid shows (places in the full list), newest first.
+    fn gallery_visible(&self) -> Vec<usize> {
+        let Some(list) = &self.gallery else { return Vec::new() };
+        list.iter().enumerate().filter(|(_, s)| self.gallery_matches(s)).map(|(n, _)| n).collect()
+    }
+
+    /// The Gallery tab: a grid of screenshots, or one enlarged.
+    fn gallery_view(&self) -> Element<'_, Message> {
+        let Some(list) = &self.gallery else { return pane(hint("Looking for screenshots…")) };
+        let visible = self.gallery_visible();
+        if let Some(n) = self.gallery_open
+            && let Some(shot) = list.get(n)
+        {
+            let pos = visible.iter().position(|&v| v == n).unwrap_or(0);
+            return self.shot_view(pos, visible.len().max(1), shot);
+        }
+        let filtering = !self.gallery_search.trim().is_empty();
+        let count = if filtering {
+            format!("{} of {} screenshots", gallery::grouped(visible.len() as i32), gallery::grouped(list.len() as i32))
+        } else if list.len() == 1 {
+            "1 screenshot".to_string()
+        } else {
+            format!("{} screenshots", gallery::grouped(list.len() as i32))
+        };
+        let search = self.gallery_search.clone();
+        let head = move || {
+            column![
+                row![
+                    text("Screenshots").size(22).font(BOLD),
+                    text(count.clone()).size(13).style(style::muted_text),
+                    space().width(Length::Fill),
+                    small("Refresh", Some(Message::RefreshGallery)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text_input("Search songs", &search).on_input(Message::GallerySearch).padding([6, 10]).size(13).width(280),
+                    hint("Right-click a screenshot to copy it."),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10)
+        };
+        if list.is_empty() {
+            return pane(column![head(), hint("No screenshots yet. Clone Hero saves one when you press its screenshot key (F12 by default) on a results screen.")].spacing(14).into());
+        }
+        // As many columns as fit, each stretched so the row fills the width evenly.
+        iced::widget::responsive(move |size| {
+            const GAP: f32 = 12.0;
+            const MIN: f32 = 230.0;
+            // The pane's padding (8 a side) and its scrollbar (6 + 12 apart).
+            let width = (size.width - 16.0 - 18.0).max(MIN);
+            let cols = ((width + GAP) / (MIN + GAP)).floor().max(1.0) as usize;
+            let card = (width - GAP * (cols - 1) as f32) / cols as f32;
+            let shown: Vec<(usize, &gallery::Shot)> = visible.iter().take(self.gallery_shown).map(|&n| (n, &list[n])).collect();
+            let rows = shown.chunks(cols).map(|chunk| {
+                let mut r = row![].spacing(GAP);
+                for (n, s) in chunk {
+                    r = r.push(self.shot_card(*n, s, card));
+                }
+                r.into()
+            });
+            let mut col = column![head(), Column::with_children(rows).spacing(GAP)].spacing(14).padding([4, 8]);
+            if visible.is_empty() && filtering {
+                col = col.push(hint("No screenshots match."));
+            }
+            if visible.len() > self.gallery_shown {
+                col = col.push(
+                    container(small_owned(format!("Show more ({} of {})", self.gallery_shown, gallery::grouped(visible.len() as i32)), Some(Message::GalleryMore))).center_x(Length::Fill),
+                );
+            }
+            pane(col.into())
+        })
+        .into()
+    }
+
+    /// A screenshot in the grid, `w` wide (the card's padding included).
+    fn shot_card<'a>(&'a self, n: usize, s: &'a gallery::Shot, w: f32) -> Element<'a, Message> {
+        let w = w - 12.0;
+        let h = w * 9.0 / 16.0;
+        let picture: Element<'a, Message> = match self.gallery_info.get(&s.path) {
+            Some(Ok(info)) => iced::widget::image(iced::widget::image::Handle::from_path(&info.thumb)).width(w).height(h).content_fit(iced::ContentFit::Cover).into(),
+            Some(Err(_)) => container(text("Couldn't open").size(12).style(style::muted_text)).center_x(w).center_y(h).into(),
+            None => container(text("…").size(14).style(style::muted_text)).center_x(w).center_y(h).into(),
+        };
+        let (title, sub) = (s.title(), s.when());
+        let card = button(
+            column![
+                picture,
+                text(title).size(13).font(BOLD).wrapping(iced::widget::text::Wrapping::None),
+                text(sub).size(11).style(style::muted_text).wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(4)
+            .width(w)
+            .clip(true),
+        )
+        .padding(6)
+        .style(style::list_item(false))
+        .on_press(Message::OpenShot(n));
+        // Right-click copies it, ready to paste into Discord.
+        iced::widget::mouse_area(card).on_right_press(Message::CopyShot(s.path.clone())).into()
+    }
+
+    /// One screenshot, big.
+    fn shot_view<'a>(&'a self, n: usize, total: usize, s: &'a gallery::Shot) -> Element<'a, Message> {
+        let quiet = |label: &'static str, m: Option<Message>| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(m);
+        let bar = row![
+            small("← All screenshots", Some(Message::CloseShot)),
+            text(format!("{} of {}", n + 1, gallery::grouped(total as i32))).size(12).style(style::muted_text),
+            space().width(Length::Fill),
+            quiet("‹ Newer", (n > 0).then_some(Message::ShotStep(-1))),
+            quiet("Older ›", (n + 1 < total).then_some(Message::ShotStep(1))),
+            quiet("Copy", Some(Message::CopyShot(s.path.clone()))),
+            quiet("Open", Some(Message::OpenShotFile(s.path.clone()))),
+            quiet("Show in folder", Some(Message::ShowShotInFolder(s.path.clone()))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let picture = iced::widget::mouse_area(iced::widget::image(iced::widget::image::Handle::from_path(&s.path)).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Contain))
+            .on_right_press(Message::CopyShot(s.path.clone()));
+        let caption = row![text(s.title()).size(16).font(BOLD), text(s.when()).size(12).style(style::muted_text)].spacing(10).align_y(Alignment::Center);
+        column![bar, caption, picture].spacing(10).height(Length::Fill).into()
     }
 
     /// The News tab: posts on the left, the one picked on the right.
