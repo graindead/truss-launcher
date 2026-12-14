@@ -4,6 +4,8 @@
 > **AI disclosure:** Truss Launcher is written with an AI model (Anthropic's Claude, through
 > Claude Code). All features are tested before release.
 
+[![Codacy grade](https://app.codacy.com/project/badge/Grade/0f0db3cc3bf14d568b1a0383139326ce)](https://app.codacy.com/gh/graindead/truss-launcher/dashboard)
+
 Truss Launcher is a launcher for [Clone Hero](https://clonehero.net). It finds your installs,
 starts the game signed in to your account, downloads any version, and updates installs in place
 with a way back. It's a companion to [Truss](https://github.com/graindead/truss), and it's
