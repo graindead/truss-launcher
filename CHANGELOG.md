@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.1
 
 - Check for updates on Settings answers right next to the button (checking, up to date, update, download progress, restart), and the banner at the top isn't shown on Settings.
 
