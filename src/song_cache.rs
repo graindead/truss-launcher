@@ -157,14 +157,18 @@ pub fn out_of_date(src: &Path, dest: &Path) -> bool {
 pub struct Converted {
     pub songs: usize,
     pub left_out: usize,
+    /// song.ini files read (the rest were unchanged since the last conversion).
+    pub read: usize,
 }
 
 /// Writes 1.1's cache `src` as a 4080 cache at `dest`, keeping only songs in `songs_folders` (all,
 /// if it lists none). The cache that was at `dest` is kept as `<name>.bak`.
 /// `progress` is told songs done of how many as it goes.
-pub fn convert_file(src: &Path, dest: &Path, songs_folders: &[String], progress: &dyn Fn(usize, usize)) -> Result<Converted, String> {
+pub fn convert_file(src: &Path, dest: &Path, songs_folders: &[String], progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Converted, String> {
     let bytes = std::fs::read(src).map_err(|e| format!("Couldn't read {}: {e}", src.display()))?;
-    let (out, done) = convert(&bytes, songs_folders, &|folder| read_ini(&Path::new(folder).join("song.ini")), progress)?;
+    // The cache being replaced: songs whose files haven't changed since keep what it says.
+    let old = std::fs::read(dest).unwrap_or_default();
+    let (out, done) = convert(&bytes, songs_folders, &old, &|folder| read_ini(&Path::new(folder).join("song.ini")), progress)?;
     if dest.is_file() {
         let mut bak = dest.as_os_str().to_owned();
         bak.push(".bak");
@@ -278,7 +282,16 @@ fn put_string(out: &mut Vec<u8>, s: &str) {
 }
 
 /// The conversion itself. `ini` gives what a song's song.ini says, by song folder.
-pub fn convert(src: &[u8], songs_folders: &[String], ini: &dyn Fn(&str) -> IniBits, progress: &dyn Fn(usize, usize)) -> Result<(Vec<u8>, Converted), String> {
+/// `old` is the 4080 cache being replaced (empty if none): a song whose song.ini and chart have
+/// the same times there keeps the song.ini values it has, so only changed songs' song.ini are
+/// read, and those on several threads at once.
+pub fn convert(
+    src: &[u8],
+    songs_folders: &[String],
+    old: &[u8],
+    ini: &(dyn Fn(&str) -> IniBits + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Vec<u8>, Converted), String> {
     let mut r = Reader { d: src, p: 0 };
     let format = r.i32()?;
     if format != FORMAT_11 {
@@ -307,13 +320,28 @@ pub fn convert(src: &[u8], songs_folders: &[String], ini: &dyn Fn(&str) -> IniBi
             f
         })
         .collect();
-    let (mut songs, mut left_out, mut sums) = (0usize, 0usize, Vec::new());
+    // First pass: the songs to keep.
+    struct Entry<'a> {
+        folder: &'a str,
+        times: &'a [u8],
+        chart: &'a str,
+        meta: &'a [u8],
+        tracks: i64,
+        lyrics: u8,
+        intensities: &'a [u8],
+        preview: i32,
+        icon: &'a str,
+        album: i16,
+        playlist_track: i16,
+        flags: &'a [u8],
+        length: i32,
+        date: i64,
+        checksum: &'a [u8],
+    }
     let total = r.i32()?.max(0) as usize;
-    for n in 0..total {
-        // Reading each song.ini is the slow part: about every 200 songs is often enough.
-        if n % 200 == 0 {
-            progress(n, total);
-        }
+    let mut entries: Vec<Entry> = Vec::with_capacity(total);
+    let mut left_out = 0usize;
+    for _ in 0..total {
         let folder = r.string()?;
         let times = r.take(16)?;
         let chart = r.string()?;
@@ -339,37 +367,119 @@ pub fn convert(src: &[u8], songs_folders: &[String], ini: &dyn Fn(&str) -> IniBi
             left_out += 1;
             continue;
         }
-        let bits = ini(folder);
-        // 1.1 caches 0 both for "no preview time" and for 0; song.ini says which.
-        let preview = if preview == 0 { bits.preview.unwrap_or(-1) } else { preview };
-        put_string(&mut out, folder);
-        out.extend_from_slice(times);
-        put_string(&mut out, chart);
-        out.push(0);
-        out.extend_from_slice(meta);
-        out.extend_from_slice(&(tracks & TRACKS_4080).to_le_bytes());
-        out.push(lyrics);
-        out.extend_from_slice(&intensities[..12]);
-        out.extend_from_slice(&preview.to_le_bytes());
-        put_string(&mut out, icon);
-        out.extend_from_slice(&album.to_le_bytes());
-        out.extend_from_slice(&playlist_track.to_le_bytes());
-        out.extend_from_slice(flags);
-        out.extend_from_slice(&length.to_le_bytes());
-        out.extend_from_slice(&date.to_le_bytes());
-        put_string(&mut out, &bits.playlist);
-        put_string(&mut out, &bits.sub_playlist);
-        out.extend_from_slice(checksum);
-        sums.extend_from_slice(checksum);
-        songs += 1;
+        entries.push(Entry { folder, times, chart, meta, tracks, lyrics, intensities, preview, icon, album, playlist_track, flags, length, date, checksum });
     }
     if r.p != src.len() {
         return Err("The song cache has more in it than expected.".into());
     }
-    progress(total, total);
+
+    // Second pass: what each song's song.ini says. Unchanged songs keep the old cache's values;
+    // the rest are read, spread over several threads (reading them is nearly all the time).
+    let known = previous(old);
+    let mut bits: Vec<Option<IniBits>> = entries
+        .iter()
+        .map(|e| known.get(&e.folder.to_lowercase()).filter(|(t, _)| t.as_slice() == e.times).map(|(_, b)| b.clone()))
+        .collect();
+    let todo: Vec<usize> = (0..entries.len()).filter(|&i| bits[i].is_none()).collect();
+    let read = todo.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    progress(0, read);
+    if !todo.is_empty() {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 16);
+        let chunk = todo.len().div_ceil(threads);
+        let results: Vec<Vec<(usize, IniBits)>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = todo
+                .chunks(chunk)
+                .map(|part| {
+                    let (entries, done) = (&entries, &done);
+                    sc.spawn(move || {
+                        part.iter()
+                            .map(|&i| {
+                                let b = ini(entries[i].folder);
+                                let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if n % 200 == 0 {
+                                    progress(n, read);
+                                }
+                                (i, b)
+                            })
+                            .collect()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (i, b) in results.into_iter().flatten() {
+            bits[i] = Some(b);
+        }
+    }
+    progress(read, read);
+
+    // Third pass: write them out.
+    let mut sums = Vec::with_capacity(entries.len() * 16);
+    for (e, b) in entries.iter().zip(&bits) {
+        let b = b.clone().unwrap_or_default();
+        // 1.1 caches 0 both for "no preview time" and for 0; song.ini says which.
+        let preview = if e.preview == 0 { b.preview.unwrap_or(-1) } else { e.preview };
+        put_string(&mut out, e.folder);
+        out.extend_from_slice(e.times);
+        put_string(&mut out, e.chart);
+        out.push(0);
+        out.extend_from_slice(e.meta);
+        out.extend_from_slice(&(e.tracks & TRACKS_4080).to_le_bytes());
+        out.push(e.lyrics);
+        out.extend_from_slice(&e.intensities[..12]);
+        out.extend_from_slice(&preview.to_le_bytes());
+        put_string(&mut out, e.icon);
+        out.extend_from_slice(&e.album.to_le_bytes());
+        out.extend_from_slice(&e.playlist_track.to_le_bytes());
+        out.extend_from_slice(e.flags);
+        out.extend_from_slice(&e.length.to_le_bytes());
+        out.extend_from_slice(&e.date.to_le_bytes());
+        put_string(&mut out, &b.playlist);
+        put_string(&mut out, &b.sub_playlist);
+        out.extend_from_slice(e.checksum);
+        sums.extend_from_slice(e.checksum);
+    }
+    let songs = entries.len();
     out[count_at..count_at + 4].copy_from_slice(&(songs as i32).to_le_bytes());
     out[4..20].copy_from_slice(&md5(&sums));
-    Ok((out, Converted { songs, left_out }))
+    Ok((out, Converted { songs, left_out, read }))
+}
+
+/// What a 4080 cache already says about each song (by lower-cased folder): its song.ini and chart
+/// times, and the song.ini values a conversion took from it. Empty if it isn't a 4080 cache.
+fn previous(old: &[u8]) -> std::collections::HashMap<String, ([u8; 16], IniBits)> {
+    let mut map = std::collections::HashMap::new();
+    let mut r = Reader { d: old, p: 0 };
+    let read = |r: &mut Reader, map: &mut std::collections::HashMap<String, ([u8; 16], IniBits)>| -> Result<(), String> {
+        if r.i32()? != FORMAT_4080 {
+            return Ok(());
+        }
+        r.take(16)?;
+        for _ in 0..7 {
+            r.u8()?;
+            for _ in 0..r.i32()?.max(0) {
+                r.string()?;
+            }
+        }
+        for _ in 0..r.i32()?.max(0) {
+            let folder = r.string()?.to_lowercase();
+            let times: [u8; 16] = r.take(16)?.try_into().unwrap();
+            r.string()?; // chart name
+            r.take(1 + 28 + 8 + 1 + 12)?;
+            let preview = r.i32()?;
+            r.string()?; // icon
+            r.take(2 + 2 + 4 + 4 + 8)?;
+            let (playlist, sub_playlist) = (r.string()?.to_string(), r.string()?.to_string());
+            r.take(16)?;
+            map.insert(folder, (times, IniBits { preview: Some(preview), playlist, sub_playlist }));
+        }
+        Ok(())
+    };
+    if read(&mut r, &mut map).is_err() {
+        map.clear(); // a broken cache: read every song.ini instead
+    }
+    map
 }
 
 fn md5(data: &[u8]) -> [u8; 16] {
@@ -388,6 +498,27 @@ mod tests {
         let (Ok(src), Ok(dest)) = (std::env::var("TL_CACHE_SRC"), std::env::var("TL_CACHE_DEST")) else { return };
         let done = convert_file(Path::new(&src), Path::new(&dest), &[], &|_, _| {}).unwrap();
         println!("{done:?}");
+    }
+
+    /// TL_CACHE_SRC: times a real conversion, with and without reading song.ini, writing nothing.
+    #[test]
+    #[ignore]
+    fn time_a_real_conversion() {
+        let Ok(src) = std::env::var("TL_CACHE_SRC") else { return };
+        let t = std::time::Instant::now();
+        let bytes = std::fs::read(&src).unwrap();
+        let read = t.elapsed();
+        let t = std::time::Instant::now();
+        let (_, done) = convert(&bytes, &[], &[], &|_| IniBits::default(), &|_, _| {}).unwrap();
+        let no_ini = t.elapsed();
+        let t = std::time::Instant::now();
+        let (first, _) = convert(&bytes, &[], &[], &|f| read_ini(&Path::new(f).join("song.ini")), &|_, _| {}).unwrap();
+        let with_ini = t.elapsed();
+        let t = std::time::Instant::now();
+        let (again, d2) = convert(&bytes, &[], &first, &|f| read_ini(&Path::new(f).join("song.ini")), &|_, _| {}).unwrap();
+        let reuse = t.elapsed();
+        assert_eq!(first, again, "reusing the old cache must give the same bytes");
+        println!("{} songs: read cache {read:?}, convert without song.ini {no_ini:?}, reading every song.ini {with_ini:?}, again from that cache {reuse:?} ({} read)", done.songs, d2.read);
     }
 
     #[test]
@@ -465,8 +596,8 @@ mod tests {
     #[test]
     fn converts_a_11_cache() {
         let ini = |folder: &str| IniBits { preview: (folder == "c:\\songs\\a").then_some(-1), playlist: "pack".into(), sub_playlist: String::new() };
-        let (out, done) = convert(&cache_11(), &["C:\\Songs\\".into()], &ini, &|_, _| {}).unwrap();
-        assert_eq!(done, Converted { songs: 1, left_out: 2 });
+        let (out, done) = convert(&cache_11(), &["C:\\Songs\\".into()], &[], &ini, &|_, _| {}).unwrap();
+        assert_eq!(done, Converted { songs: 1, left_out: 2, read: 1 });
         let mut r = Reader { d: &out, p: 0 };
         assert_eq!(r.i32().unwrap(), FORMAT_4080);
         assert_eq!(r.take(16).unwrap(), md5(&[0xAB; 16]));
@@ -492,9 +623,19 @@ mod tests {
         assert_eq!(r.take(16).unwrap(), &[0xAB; 16]);
         assert_eq!(r.p, out.len());
 
+        // Converting again over that cache: nothing changed, so no song.ini is read, same bytes.
+        let never = |_: &str| -> IniBits { panic!("song.ini read for an unchanged song") };
+        let (again, d2) = convert(&cache_11(), &["C:\\Songs\\".into()], &out, &never, &|_, _| {}).unwrap();
+        assert_eq!((again, d2.read), (out.clone(), 0));
+        // A song whose times changed is read again.
+        let mut changed = cache_11();
+        let at = changed.windows(10).position(|w| w == b"c:\\songs\\a").unwrap() + 10;
+        changed[at] ^= 1;
+        assert_eq!(convert(&changed, &["C:\\Songs\\".into()], &out, &ini, &|_, _| {}).unwrap().1.read, 1);
+
         // No songs folders: every song 4080 can load.
-        assert_eq!(convert(&cache_11(), &[], &ini, &|_, _| {}).unwrap().1, Converted { songs: 2, left_out: 1 });
+        assert_eq!(convert(&cache_11(), &[], &[], &ini, &|_, _| {}).unwrap().1, Converted { songs: 2, left_out: 1, read: 2 });
         // Not a 1.1 cache.
-        assert!(convert(&FORMAT_4080.to_le_bytes(), &[], &ini, &|_, _| {}).is_err());
+        assert!(convert(&FORMAT_4080.to_le_bytes(), &[], &[], &ini, &|_, _| {}).is_err());
     }
 }
