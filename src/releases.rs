@@ -312,12 +312,17 @@ async fn run_install(tag: &str, asset: &Asset, dest: &Path, portable: bool, tx: 
 /// Downloads a release's archive into the cache (resuming a partial one) and checks it against
 /// GitHub's SHA-256. Returns where it is.
 pub async fn fetch_zip(tag: &str, asset: &Asset, tx: &mut futures::channel::mpsc::Sender<Event>) -> Result<PathBuf, String> {
+    fetch_file(&format!("{tag}.{}", asset.kind.ext()), asset, tx).await
+}
+
+/// Downloads any GitHub release file into the cache as `name` (resuming a partial one) and checks
+/// it against its SHA-256. Returns where it is.
+pub async fn fetch_file(name: &str, asset: &Asset, tx: &mut futures::channel::mpsc::Sender<Event>) -> Result<PathBuf, String> {
     let dir = downloads_dir().ok_or("No folder to download into")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make the download folder: {e}"))?;
-    let safe_tag: String = tag.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    let ext = asset.kind.ext();
-    let zip_path = dir.join(format!("{safe_tag}.{ext}"));
-    let part = dir.join(format!("{safe_tag}.{ext}.part"));
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    let zip_path = dir.join(&safe);
+    let part = dir.join(format!("{safe}.part"));
 
     if !zip_path.is_file() {
         download(asset, &part, tx).await?;
@@ -378,7 +383,7 @@ async fn download(asset: &Asset, part: &Path, tx: &mut futures::channel::mpsc::S
     Ok(())
 }
 
-fn sha256_file(p: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(p: &Path) -> std::io::Result<String> {
     let mut f = std::fs::File::open(p)?;
     let mut h = sha2::Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -467,7 +472,7 @@ fn unpack_rar(path: &Path, dest: &Path, progress: futures::channel::mpsc::Sender
 
 /// An archive entry's name as a path inside the install, or None if it would land outside it
 /// (absolute, a drive, or "..").
-fn safe_rel(name: &str) -> Option<PathBuf> {
+pub(crate) fn safe_rel(name: &str) -> Option<PathBuf> {
     let p = Path::new(name);
     p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)).then(|| p.to_path_buf())
 }

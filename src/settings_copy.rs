@@ -11,6 +11,9 @@
 //! install keeps pointing at its own.
 //!
 //! Everything replaced is backed up first, and the last copy can be undone.
+//!
+//! It also reads and sets an install's songs folders (`[directories]` in settings.ini), and keeps
+//! folders that are turned off in a list of its own so they can be turned back on.
 
 use std::path::{Path, PathBuf};
 
@@ -96,6 +99,140 @@ pub fn copy(from: &Path, to: &Path, songs_folders: bool) -> Result<Copied, Strin
 
     std::fs::write(backup.join(ADDED), added.join("\n")).map_err(|e| e.to_string())?;
     Ok(done)
+}
+
+/// The songs folders an install's settings.ini lists (`[directories] path0`, `path1`...), in order.
+pub fn songs_folders(data: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(data.join("settings.ini")) else { return Vec::new() };
+    let mut in_dirs = false;
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = section_name(line) {
+            in_dirs = name.eq_ignore_ascii_case("directories");
+            continue;
+        }
+        if !in_dirs {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, v) = (k.trim(), v.trim());
+        if let Some(n) = k.strip_prefix("path").and_then(|n| n.parse::<u32>().ok()) {
+            if !v.is_empty() {
+                found.push((n, v.to_string()));
+            }
+        }
+    }
+    found.sort_by_key(|(n, _)| *n);
+    found.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Rewrites the `[directories]` section of an install's settings.ini to list `folders`, leaving
+/// every other line as it was. The game has to have made its settings.ini first.
+pub fn set_songs_folders(data: &Path, folders: &[String]) -> Result<(), String> {
+    let path = data.join("settings.ini");
+    let bytes = std::fs::read(&path).map_err(|_| "This install has no settings yet. Start it once, then pick its songs folders here.".to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "Its settings.ini isn't UTF-8, so it's left alone.".to_string())?;
+    std::fs::write(&path, with_songs_folders(&text, folders)).map_err(|e| format!("Couldn't save settings.ini: {e}"))
+}
+
+fn with_songs_folders(text: &str, folders: &[String]) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let body: Vec<String> = if folders.is_empty() {
+        vec!["path0 = ".to_string()]
+    } else {
+        folders.iter().enumerate().map(|(i, f)| format!("path{i} = {f}")).collect()
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut in_dirs = false;
+    let mut seen = false;
+    for line in text.lines() {
+        if let Some(name) = section_name(line) {
+            in_dirs = name.eq_ignore_ascii_case("directories") && !seen;
+            out.push(line.to_string());
+            if in_dirs {
+                seen = true;
+                out.extend(body.iter().cloned());
+            }
+            continue;
+        }
+        // The old folder lines go; blank lines and anything else in the section stay.
+        if in_dirs && key_name(line).is_some_and(|k| k.len() > 4 && k[..4].eq_ignore_ascii_case("path") && k[4..].parse::<u32>().is_ok()) {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !seen {
+        while out.last().is_some_and(|l| l.trim().is_empty()) {
+            out.pop();
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("[directories]".into());
+        out.extend(body);
+    }
+    let mut s = out.join(nl);
+    s.push_str(nl);
+    s
+}
+
+/// A songs folder in the launcher's list: on (in settings.ini, so the game scans it) or off.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SongsFolder {
+    pub path: String,
+    pub on: bool,
+}
+
+/// Where the launcher keeps the songs folders list with the ones that are off, next to the
+/// settings (so normal installs, which share their settings, share it too). settings.ini only
+/// lists the ones that are on.
+fn songs_list_path(data: &Path) -> PathBuf {
+    data.join(BACKUPS).join("songs-folders.json")
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    crate::installs::key(Path::new(a)) == crate::installs::key(Path::new(b))
+}
+
+/// The songs folders, on and off, in the order they were listed. What settings.ini says wins:
+/// a folder the game lists is on (one added in the game is added at the end), and one the list
+/// had on that the game no longer lists is dropped.
+pub fn songs_list(data: &Path) -> Vec<SongsFolder> {
+    let active = songs_folders(data);
+    let stored: Vec<SongsFolder> = std::fs::read(songs_list_path(data)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut out: Vec<SongsFolder> = Vec::new();
+    for s in stored {
+        if out.iter().any(|o| same_folder(&o.path, &s.path)) {
+            continue;
+        }
+        let listed = active.iter().any(|a| same_folder(a, &s.path));
+        if listed || !s.on {
+            out.push(SongsFolder { path: s.path, on: listed });
+        }
+    }
+    for a in active {
+        if !out.iter().any(|o| same_folder(&o.path, &a)) {
+            out.push(SongsFolder { path: a, on: true });
+        }
+    }
+    out
+}
+
+/// Saves the list: the folders that are on go into settings.ini, in order, and the whole list is
+/// kept for the launcher (or its file removed when every folder is on).
+pub fn set_songs_list(data: &Path, list: &[SongsFolder]) -> Result<(), String> {
+    let on: Vec<String> = list.iter().filter(|f| f.on).map(|f| f.path.clone()).collect();
+    set_songs_folders(data, &on)?;
+    let p = songs_list_path(data);
+    if list.iter().all(|f| f.on) {
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir(data.join(BACKUPS)); // only if empty
+        return Ok(());
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&p, serde_json::to_vec_pretty(list).unwrap_or_default()).map_err(|e| format!("Couldn't save the songs folders list: {e}"))
 }
 
 /// The newest copy's backup in a data folder, if there's one to undo.
@@ -260,6 +397,55 @@ mod tests {
         // A fresh install: no folders of its own, so none are copied.
         let m = merge_settings(SRC, "", false);
         assert!(!m.contains("[directories]") && !m.contains("cache_file") && m.contains("[video]"));
+    }
+
+    #[test]
+    fn songs_folders_round_trip() {
+        let ini = "[game]\r\nnote_speed = 9\r\n\r\n[directories]\r\npath1 = D:\\B\r\npath0 = C:\\A\r\npath2 = \r\n\r\n[video]\r\nfps = 240\r\n";
+        let dir = std::env::temp_dir().join(format!("truss-launcher-songs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(set_songs_folders(&dir, &["X".into()]).is_err(), "no settings.ini: left alone");
+        std::fs::write(dir.join("settings.ini"), ini).unwrap();
+        assert_eq!(songs_folders(&dir), ["C:\\A", "D:\\B"]);
+
+        set_songs_folders(&dir, &["C:\\A".into(), "E:\\New".into(), "D:\\B".into()]).unwrap();
+        let s = std::fs::read_to_string(dir.join("settings.ini")).unwrap();
+        assert_eq!(s, "[game]\r\nnote_speed = 9\r\n\r\n[directories]\r\npath0 = C:\\A\r\npath1 = E:\\New\r\npath2 = D:\\B\r\n\r\n[video]\r\nfps = 240\r\n");
+        assert_eq!(songs_folders(&dir), ["C:\\A", "E:\\New", "D:\\B"]);
+
+        set_songs_folders(&dir, &[]).unwrap();
+        assert!(songs_folders(&dir).is_empty());
+        assert!(std::fs::read_to_string(dir.join("settings.ini")).unwrap().contains("[directories]\r\npath0 = \r\n"));
+
+        // No [directories] section yet: one is added at the end.
+        assert_eq!(with_songs_folders("[game]\r\nx = 1\r\n\r\n", &["F:\\S".into()]), "[game]\r\nx = 1\r\n\r\n[directories]\r\npath0 = F:\\S\r\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn songs_folders_on_and_off() {
+        let dir = std::env::temp_dir().join(format!("truss-launcher-songs-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.ini"), "[directories]\r\npath0 = C:\\A\r\npath1 = D:\\B\r\npath2 = E:\\C\r\n").unwrap();
+        let f = |p: &str, on: bool| SongsFolder { path: p.into(), on };
+        assert_eq!(songs_list(&dir), [f("C:\\A", true), f("D:\\B", true), f("E:\\C", true)]);
+
+        // B off: out of settings.ini, still in its place in the list.
+        set_songs_list(&dir, &[f("C:\\A", true), f("D:\\B", false), f("E:\\C", true)]).unwrap();
+        assert_eq!(songs_folders(&dir), ["C:\\A", "E:\\C"]);
+        assert_eq!(songs_list(&dir), [f("C:\\A", true), f("D:\\B", false), f("E:\\C", true)]);
+
+        // The game dropped C and added F: the list follows it, B stays off.
+        set_songs_folders(&dir, &["C:\\A".into(), "F:\\New".into()]).unwrap();
+        assert_eq!(songs_list(&dir), [f("C:\\A", true), f("D:\\B", false), f("F:\\New", true)]);
+
+        // All back on: the launcher's file goes.
+        set_songs_list(&dir, &[f("C:\\A", true), f("D:\\B", true), f("F:\\New", true)]).unwrap();
+        assert_eq!(songs_folders(&dir), ["C:\\A", "D:\\B", "F:\\New"]);
+        assert!(!songs_list_path(&dir).exists() && !dir.join(BACKUPS).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -4,6 +4,9 @@
 
 - Copy settings from one install to another: settings.ini, profiles.ini and custom content. Each install keeps its own songs folders unless you choose otherwise. What's replaced is backed up, and the last copy can be undone.
 - New icon: a truss L with a play badge, so it's told apart from Truss.
+- Songs folders on each install's page: add, open, remove, and untick a folder to leave it out without losing it.
+- Mods: install, update, turn off or remove FST (Faster Scanning Thing), the right release for the install's version, checked against GitHub's checksum. A `winhttp.dll` that isn't FST is left alone.
+- Messages at the bottom fade out after a few seconds, in a thin footer that keeps its size, and Copy settings says "Copied ✓" for a moment after a copy.
 
 ## v0.1.0
 

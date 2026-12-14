@@ -7,6 +7,7 @@ mod official;
 mod icon_paint;
 mod installer;
 mod installs;
+mod mods;
 mod releases;
 mod self_update;
 mod settings_copy;
@@ -24,8 +25,9 @@ use iced::{Alignment, Element, Font, Length, Task, Theme};
 use account::Session;
 use installs::{Install, Store};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const RENAME_ID: &str = "rename-install";
 
@@ -120,9 +122,28 @@ impl Job {
     }
 }
 
+#[derive(Clone, PartialEq)]
 enum Status {
     Info(String),
     Error(String),
+}
+
+/// How long the status line stays before it fades, and how long the fade takes. Errors stay longer.
+const STATUS_HOLD: Duration = Duration::from_secs(4);
+const ERROR_HOLD: Duration = Duration::from_secs(10);
+const STATUS_FADE: Duration = Duration::from_millis(1500);
+/// How long the Copy settings button says Copied.
+const COPIED_FOR: Duration = Duration::from_secs(3);
+/// One line of 12 px text.
+const STATUS_LINE: f32 = 16.0;
+
+impl Status {
+    fn hold(&self) -> Duration {
+        match self {
+            Status::Info(_) => STATUS_HOLD,
+            Status::Error(_) => ERROR_HOLD,
+        }
+    }
 }
 
 /// Signing in to Clone Hero.
@@ -142,6 +163,8 @@ struct App {
     running: Option<String>,
     jobs: HashMap<String, Job>,
     status: Option<Status>,
+    /// When the status line last changed, for fading it out.
+    status_since: Option<Instant>,
     /// The Clone Hero sign-in, given to the game on Play.
     /// Every signed-in Clone Hero account; the active one is given to the game on Play.
     accounts: account::Accounts,
@@ -174,6 +197,12 @@ struct App {
     copy_from: HashMap<String, String>,
     /// Copy settings: the songs folders come along too.
     copy_songs: bool,
+    /// When settings were last copied into an install (by key), so its button says Copied for a moment.
+    copied_at: HashMap<String, Instant>,
+    /// FST's releases (`None` while loading).
+    mods: Option<Result<mods::Catalog, String>>,
+    /// FST downloads in progress, by install key.
+    mod_jobs: HashMap<String, Download>,
 }
 
 /// An install in the Copy settings list.
@@ -261,8 +290,21 @@ enum Message {
     CopyFrom(String, String),
     CopySongs(bool),
     CopySettings(String),
-    SettingsCopied(Result<String, String>),
+    SettingsCopied(String, Result<String, String>),
     UndoSettingsCopy(String),
+    AddSongsFolder(String),
+    SongsFolderPicked(String, Option<PathBuf>),
+    RemoveSongsFolder(String, usize),
+    ToggleSongsFolder(String, usize, bool),
+    LoadMods,
+    /// Redraws the status line while it fades.
+    StatusTick,
+    ModsLoaded(Result<mods::Catalog, String>),
+    ModInstall(String),
+    ModEvent(String, releases::Event),
+    ModOn(String, bool),
+    ModRemove(String),
+    ModPage,
     StartRename(String),
     RenameInput(String),
     SaveRename,
@@ -296,6 +338,7 @@ impl App {
             running: None,
             jobs: HashMap::new(),
             status: None,
+            status_since: None,
             accounts: account::Accounts::load(),
             account_menu: false,
             manage_accounts: false,
@@ -314,6 +357,9 @@ impl App {
             renaming: None,
             copy_from: HashMap::new(),
             copy_songs: false,
+            copied_at: HashMap::new(),
+            mods: None,
+            mod_jobs: HashMap::new(),
         };
         self_update::cleanup_old();
         app.theme = theme_by_name(app.store.theme.as_deref(), &app.truss_themes);
@@ -333,9 +379,10 @@ impl App {
         }));
         let catalog = Task::perform(releases::catalog(), Message::CatalogLoaded);
         let me = Task::perform(self_update::check(), Message::SelfUpdateChecked);
+        let mod_list = Task::perform(mods::catalog(), Message::ModsLoaded);
         let pins = pin_icon_task(&app.theme);
         let frame = frame_task(&app.theme);
-        (app, Task::batch([check, catalog, me, pins, frame]))
+        (app, Task::batch([check, catalog, me, mod_list, pins, frame]))
     }
 
     fn theme(&self) -> Theme {
@@ -343,10 +390,17 @@ impl App {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        iced::event::listen_with(|e, _, _| match e {
+        let resized = iced::event::listen_with(|e, _, _| match e {
             iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::WindowResized),
             _ => None,
-        })
+        });
+        // Only while there's a status line: it's redrawn as it fades, then cleared.
+        let fade = if self.status_since.is_some() || !self.copied_at.is_empty() {
+            iced::time::every(Duration::from_millis(50)).map(|_| Message::StatusTick)
+        } else {
+            iced::Subscription::none()
+        };
+        iced::Subscription::batch([resized, fade])
     }
 
     /// The page tabs in the title bar.
@@ -397,7 +451,32 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let before = self.status.clone();
+        let task = self.handle(message);
+        if self.status != before {
+            self.status_since = self.status.is_some().then(Instant::now);
+        }
+        task
+    }
+
+    /// How visible the status line is: 1 until it's been up a while, then down to 0.
+    fn status_alpha(&self) -> f32 {
+        let (Some(s), Some(since)) = (&self.status, self.status_since) else { return 1.0 };
+        let shown = since.elapsed();
+        if shown <= s.hold() {
+            return 1.0;
+        }
+        1.0 - ((shown - s.hold()).as_secs_f32() / STATUS_FADE.as_secs_f32()).min(1.0)
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::StatusTick => {
+                if self.status_alpha() <= 0.0 {
+                    self.status = None;
+                }
+                self.copied_at.retain(|_, t| t.elapsed() < COPIED_FOR);
+            }
             Message::CheckSelfUpdate => {
                 self.self_update = SelfUpdate::Checking { manual: true };
                 return Task::perform(self_update::check(), Message::SelfUpdateChecked);
@@ -815,10 +894,13 @@ impl App {
                                 format!("Copied {from_name}'s settings{custom} ✓ What was replaced is backed up; Undo puts it back.")
                             })
                     },
-                    Message::SettingsCopied,
+                    move |r| Message::SettingsCopied(to.clone(), r),
                 );
             }
-            Message::SettingsCopied(r) => {
+            Message::SettingsCopied(k, r) => {
+                if r.is_ok() {
+                    self.copied_at.insert(k, Instant::now());
+                }
                 self.status = Some(match r {
                     Ok(m) => Status::Info(m),
                     Err(e) => Status::Error(format!("Couldn't copy the settings: {e}")),
@@ -830,6 +912,106 @@ impl App {
                     Ok(()) => Status::Info("Undone ✓ The settings are back to how they were before the copy.".into()),
                     Err(e) => Status::Error(format!("Couldn't undo: {e}")),
                 });
+            }
+            Message::AddSongsFolder(k) => {
+                return Task::perform(pick_folder("Pick a songs folder"), move |d| Message::SongsFolderPicked(k.clone(), d));
+            }
+            Message::SongsFolderPicked(_, None) => {}
+            Message::SongsFolderPicked(k, Some(d)) => {
+                let Some(data) = self.find(&k).and_then(|i| settings_copy::data_dir(&i.dir, i.portable)) else { return Task::none() };
+                let mut list = settings_copy::songs_list(&data);
+                let new = d.to_string_lossy().into_owned();
+                if let Some(f) = list.iter_mut().find(|f| installs::key(Path::new(&f.path)) == installs::key(&d)) {
+                    if f.on {
+                        self.status = Some(Status::Info("That folder is already listed.".into()));
+                        return Task::none();
+                    }
+                    f.on = true;
+                } else {
+                    list.push(settings_copy::SongsFolder { path: new, on: true });
+                }
+                self.status = Some(match settings_copy::set_songs_list(&data, &list) {
+                    Ok(()) => Status::Info("Songs folder added ✓ Scan songs in Clone Hero to pick it up.".into()),
+                    Err(e) => Status::Error(e),
+                });
+            }
+            Message::RemoveSongsFolder(k, n) => {
+                let Some(data) = self.find(&k).and_then(|i| settings_copy::data_dir(&i.dir, i.portable)) else { return Task::none() };
+                let mut list = settings_copy::songs_list(&data);
+                if n < list.len() {
+                    list.remove(n);
+                    self.status = Some(match settings_copy::set_songs_list(&data, &list) {
+                        Ok(()) => Status::Info("Songs folder taken off the list ✓ Nothing in it was touched.".into()),
+                        Err(e) => Status::Error(e),
+                    });
+                }
+            }
+            Message::ToggleSongsFolder(k, n, on) => {
+                let Some(data) = self.find(&k).and_then(|i| settings_copy::data_dir(&i.dir, i.portable)) else { return Task::none() };
+                let mut list = settings_copy::songs_list(&data);
+                if let Some(f) = list.get_mut(n) {
+                    f.on = on;
+                    self.status = Some(match settings_copy::set_songs_list(&data, &list) {
+                        Ok(()) if on => Status::Info("Songs folder on ✓ Scan songs in Clone Hero to pick it up.".into()),
+                        Ok(()) => Status::Info("Songs folder off ✓ Its songs leave the game's list at the next scan; the folder stays listed here.".into()),
+                        Err(e) => Status::Error(e),
+                    });
+                }
+            }
+            Message::LoadMods => {
+                self.mods = None;
+                return Task::perform(mods::catalog(), Message::ModsLoaded);
+            }
+            Message::ModsLoaded(c) => self.mods = Some(c),
+            Message::ModInstall(k) => {
+                let Some(i) = self.find(&k) else { return Task::none() };
+                let Some(Ok(c)) = &self.mods else { return Task::none() };
+                let Ok(r) = c.for_game(i.version.as_deref()) else { return Task::none() };
+                if self.mod_jobs.contains_key(&k) {
+                    return Task::none();
+                }
+                let (task, handle) = Task::run(mods::install(i.dir.clone(), r.clone()), {
+                    let k = k.clone();
+                    move |e| Message::ModEvent(k.clone(), e)
+                })
+                .abortable();
+                self.mod_jobs.insert(k, Download { state: releases::Event::Downloading(0, 0), handle: Some(handle) });
+                return task;
+            }
+            Message::ModEvent(k, e) => match &e {
+                releases::Event::Installed(_) => {
+                    self.mod_jobs.remove(&k);
+                    self.status = Some(Status::Info("FST installed ✓ It loads the next time Clone Hero starts.".into()));
+                }
+                releases::Event::Failed(m) => {
+                    self.mod_jobs.remove(&k);
+                    self.status = Some(Status::Error(format!("Couldn't install FST: {m}")));
+                }
+                _ => {
+                    if let Some(d) = self.mod_jobs.get_mut(&k) {
+                        d.state = e;
+                    }
+                }
+            },
+            Message::ModOn(k, on) => {
+                let Some(dir) = self.find(&k).map(|i| i.dir.clone()) else { return Task::none() };
+                self.status = Some(match mods::set_on(&dir, on) {
+                    Ok(()) if on => Status::Info("FST is on ✓ It loads the next time Clone Hero starts.".into()),
+                    Ok(()) => Status::Info("FST is off ✓ Clone Hero starts without it; turn it back on any time.".into()),
+                    Err(e) => Status::Error(e),
+                });
+            }
+            Message::ModRemove(k) => {
+                let Some(dir) = self.find(&k).map(|i| i.dir.clone()) else { return Task::none() };
+                self.status = Some(match mods::remove(&dir) {
+                    Ok(()) => Status::Info("FST removed ✓".into()),
+                    Err(e) => Status::Error(e),
+                });
+            }
+            Message::ModPage => {
+                if let Err(e) = open::that(mods::PAGE) {
+                    self.status = Some(Status::Error(format!("Couldn't open FST's page: {e}")));
+                }
             }
             Message::StartRename(k) => {
                 let current = self.find(&k).map(|i| i.label()).unwrap_or_default();
@@ -975,18 +1157,28 @@ impl App {
             }
         };
 
-        let mut page = column![].spacing(12).padding(iced::Padding { top: 8.0, right: 16.0, bottom: 16.0, left: 16.0 });
+        let mut page = column![].spacing(12).height(Length::Fill).padding(iced::Padding { top: 8.0, right: 16.0, bottom: 0.0, left: 16.0 });
         if let Some(banner) = self.self_update_view() {
             page = page.push(banner);
         }
         page = page.push(content);
+        // The status line always has room for one line, so the page doesn't change size when a
+        // message comes and goes (a long one can still take two lines).
+        let mut status_line = row![space().height(Length::Fixed(STATUS_LINE))].width(Length::Fill).padding(iced::Padding { top: 5.0, right: 16.0, bottom: 7.0, left: 16.0 });
         if let Some(s) = &self.status {
-            page = page.push(match s {
-                Status::Info(m) => text(m).size(12).style(style::muted_text),
-                Status::Error(m) => text(m).size(12).style(style::bad_text),
-            });
+            let alpha = self.status_alpha();
+            let (m, base): (&String, fn(&Theme) -> iced::widget::text::Style) = match s {
+                Status::Info(m) => (m, style::muted_text),
+                Status::Error(m) => (m, style::bad_text),
+            };
+            status_line = status_line.push(text(m).size(12).width(Length::Fill).style(move |t: &Theme| {
+                let mut st = base(t);
+                st.color = st.color.map(|c| iced::Color { a: c.a * alpha, ..c });
+                st
+            }));
         }
-        let page = container(page).width(Length::Fill).height(Length::Fill);
+        // A thin footer under the page: the message, with a little room above and below.
+        let page = container(column![page, status_line]).width(Length::Fill).height(Length::Fill);
         let window = column![self.title_bar.view(self.tabs(), actions.into(), Message::TitleBar), page].into();
         let framed = self.title_bar.frame(window, Message::TitleBar);
         // A click outside the menu or window closes it. The menu sits inside the click area and
@@ -1538,11 +1730,128 @@ impl App {
         if !i.exists {
             col = col.push(text(format!("{} isn't in this folder any more.", installs::EXE)).size(13).style(style::warn_text));
         }
-        col = col.push(stats).push(options).push(self.copy_settings_view(i)).push(check).push(keep);
+        col = col.push(stats).push(options).push(self.songs_view(i)).push(self.mods_view(i)).push(self.copy_settings_view(i)).push(check).push(keep);
         if !i.backups.is_empty() {
             col = col.push(section("Undo an update", self.backups_view(i)));
         }
         col.push(footer).into()
+    }
+
+    /// FST for this install.
+    fn mods_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let k = &i.key;
+        let catalog = match &self.mods {
+            None => return section("Mods", hint("Looking up FST's releases on GitHub…")),
+            Some(Err(e)) => {
+                return section(
+                    "Mods",
+                    row![column![hint(format!("Couldn't get FST's releases: {e}"))].width(Length::Fill), small("Try again", Some(Message::LoadMods))].spacing(8).align_y(Alignment::Center),
+                );
+            }
+            Some(Ok(c)) => c,
+        };
+        let running = self.running.as_deref() == Some(k.as_str());
+        let mini = |label: String, msg: Option<Message>| -> Element<'a, Message> { button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(msg).into() };
+        let state = mods::state(&i.dir, Some(catalog));
+        let target = catalog.for_game(i.version.as_deref());
+        let job = self.mod_jobs.get(k);
+        let ok = !running && job.is_none();
+        let status: String = match (&state, &target) {
+            (mods::State::Missing, Ok(_)) => "Not installed".into(),
+            (mods::State::Missing, Err(e)) => e.clone(),
+            (mods::State::Installed { on, version }, _) => {
+                let v = version.as_ref().map(|v| format!("v{v}")).unwrap_or_else(|| "Installed".into());
+                format!("{v} · {}", if *on { "on" } else { "off" })
+            }
+            (mods::State::Other, _) => format!("Another mod is using {}, so FST can't go here.", mods::DLL),
+        };
+        let mut buttons = row![].spacing(4).align_y(Alignment::Center);
+        if let Some(d) = job {
+            let t = match d.state {
+                releases::Event::Downloading(done, total) if total > 0 => format!("Downloading… {} of {} KB", done >> 10, total >> 10),
+                releases::Event::Checking => "Checking…".into(),
+                _ => "Downloading…".into(),
+            };
+            buttons = buttons.push(text(t).size(12).style(style::muted_text));
+        } else {
+            match (&state, &target) {
+                (mods::State::Missing, Ok(r)) => buttons = buttons.push(small_owned(format!("Install v{}", r.version()), ok.then(|| Message::ModInstall(k.clone())))),
+                (mods::State::Installed { on, version }, _) => {
+                    if let Ok(r) = &target
+                        && version.as_deref() != Some(r.version())
+                    {
+                        let label = if version.is_some() { format!("Update to v{}", r.version()) } else { format!("Reinstall v{}", r.version()) };
+                        buttons = buttons.push(mini(label, ok.then(|| Message::ModInstall(k.clone()))));
+                    }
+                    buttons = buttons.push(mini(if *on { "Turn off".into() } else { "Turn on".into() }, ok.then(|| Message::ModOn(k.clone(), !*on))));
+                    buttons = buttons.push(mini("Remove".into(), ok.then(|| Message::ModRemove(k.clone()))));
+                }
+                _ => {}
+            }
+        }
+        buttons = buttons.push(mini("GitHub".into(), Some(Message::ModPage)));
+        let mut c = column![row![
+            column![row![text(mods::NAME).size(14).font(BOLD), text(status).size(12).style(style::muted_text)].spacing(8).align_y(Alignment::Center), hint(mods::ABOUT)]
+                .spacing(2)
+                .width(Length::Fill),
+            buttons,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)]
+        .spacing(8);
+        if running {
+            c = c.push(hint("Close Clone Hero first: FST's file is in use while it runs."));
+        }
+        section("Mods", c)
+    }
+
+    /// The songs folders this install's Clone Hero looks in.
+    fn songs_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let k = &i.key;
+        let Some(data) = settings_copy::data_dir(&i.dir, i.portable) else { return column![].into() };
+        let has_settings = data.join("settings.ini").is_file();
+        let busy = self.running.is_some();
+        let folders = settings_copy::songs_list(&data);
+        let mut c = column![].spacing(6);
+        if !has_settings {
+            c = c.push(hint("Start this install once so it makes its settings, then pick its songs folders here."));
+            return section("Songs folders", c);
+        }
+        if folders.is_empty() {
+            c = c.push(hint("No songs folders yet."));
+        }
+        for (n, folder) in folders.iter().enumerate() {
+            let f = &folder.path;
+            let missing = !Path::new(f).is_dir();
+            let mut name = text(f.clone()).size(13);
+            if missing {
+                name = name.style(style::warn_text);
+            } else if !folder.on {
+                name = name.style(style::muted_text);
+            }
+            let tick = iced::widget::checkbox(folder.on).size(16);
+            let tick = if busy { tick } else { tick.on_toggle({ let k = k.clone(); move |on| Message::ToggleSongsFolder(k.clone(), n, on) }) };
+            c = c.push(
+                row![
+                    tick,
+                    name.width(Length::Fill),
+                    text(if missing { "not found" } else { "" }).size(12).style(style::warn_text),
+                    button(text("Open").size(12)).padding([4, 8]).style(style::subtle).on_press_maybe((!missing).then(|| Message::OpenFolder(PathBuf::from(f)))),
+                    button(text("Remove").size(12)).padding([4, 8]).style(style::subtle).on_press_maybe((!busy).then(|| Message::RemoveSongsFolder(k.clone(), n))),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        let note = if busy {
+            "Close Clone Hero first: it saves its settings when it closes."
+        } else if i.portable {
+            "Untick a folder to leave it out without losing it. Remove only takes it off the list; the songs stay where they are. Scan songs in Clone Hero after a change."
+        } else {
+            "Shared with your other normal installs. Untick a folder to leave it out without losing it; Remove only takes it off the list. Scan songs in Clone Hero after a change."
+        };
+        c = c.push(row![column![hint(note)].width(Length::Fill), small("Add folder…", (!busy).then(|| Message::AddSongsFolder(k.clone())))].spacing(8).align_y(Alignment::Center));
+        section("Songs folders", c)
     }
 
     /// Copy settings from another install into this one.
@@ -1573,7 +1882,11 @@ impl App {
                 .padding([5, 10]),
                 iced::widget::checkbox(self.copy_songs).label("Use its songs folders too").on_toggle(Message::CopySongs).size(16).text_size(13),
                 space().width(Length::Fill),
-                small("Copy settings", (picked.is_some() && !busy).then(|| Message::CopySettings(k.clone()))),
+                if self.copied_at.get(k).is_some_and(|t| t.elapsed() < COPIED_FOR) {
+                    small("Copied ✓", None)
+                } else {
+                    small("Copy settings", (picked.is_some() && !busy).then(|| Message::CopySettings(k.clone())))
+                },
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -1789,6 +2102,10 @@ fn icon(glyph: char, size: u32) -> iced::widget::Text<'static> {
 }
 
 fn small<'a>(label: &'a str, on_press: Option<Message>) -> Element<'a, Message> {
+    button(text(label).size(13)).padding([6, 12]).style(style::secondary).on_press_maybe(on_press).into()
+}
+
+fn small_owned<'a>(label: String, on_press: Option<Message>) -> Element<'a, Message> {
     button(text(label).size(13)).padding([6, 12]).style(style::secondary).on_press_maybe(on_press).into()
 }
 

@@ -48,6 +48,16 @@ beside the install first, then swaps them in. If any step fails, everything is p
 replaced files are kept, so you can go back to the old version. An update only ever writes the
 game's own files: your songs, settings and PlayerData are never part of it.
 
+**Songs folders and settings.** Each install's page lists the songs folders it scans: add one,
+open one, or untick it to leave it out without losing it. Copy settings brings another install's
+settings, profiles and custom content over, keeping this install's own songs folders unless you
+ask, and the last copy can be undone.
+
+**FST.** Install [Faster Scanning Thing](https://github.com/graindead/faster-scanning-thing) on an
+install with one click: the release for that install's version, checked against GitHub's
+SHA-256. Update it, turn it off without deleting it, or remove it. A `winhttp.dll` that isn't FST
+is never touched.
+
 **Check and copy.** Check an install's files against the official file list for its version,
 or copy a version's game files into a folder of their own.
 
@@ -72,6 +82,11 @@ light.
   encrypted with Windows DPAPI: `accounts.dat` in the same folder.
 - Downloads in progress: `%LOCALAPPDATA%\Truss Launcher\cache`, deleted once installed.
 - Inside an install it updates: a `.truss-launcher` folder for staging files and the backups.
+- In an install's settings folder (`PlayerData`, or `Documents\Clone Hero` for normal installs):
+  `settings.ini` and `profiles.ini` when you change songs folders or copy settings, and a
+  `.truss-launcher` folder with the last copy's backup and the songs folders you've turned off.
+- Next to `Clone Hero.exe`, only when you ask: FST's `winhttp.dll` (or `winhttp.dll.off` while
+  it's turned off).
 - "Remove from list" only hides an install; nothing is deleted.
 
 ## Open source
