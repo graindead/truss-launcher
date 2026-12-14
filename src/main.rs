@@ -9,6 +9,7 @@ mod installer;
 mod installs;
 mod releases;
 mod self_update;
+mod settings_copy;
 mod style;
 mod taskbar_icon;
 mod themes;
@@ -169,6 +170,23 @@ struct App {
     self_update: SelfUpdate,
     /// An install being renamed (by key) and the name typed so far.
     renaming: Option<(String, String)>,
+    /// Copy settings: the install picked to copy from, by target install key.
+    copy_from: HashMap<String, String>,
+    /// Copy settings: the songs folders come along too.
+    copy_songs: bool,
+}
+
+/// An install in the Copy settings list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pick {
+    key: String,
+    label: String,
+}
+
+impl std::fmt::Display for Pick {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
 }
 
 /// Updating Truss Launcher itself.
@@ -239,6 +257,12 @@ enum Message {
     Exited(String, Result<u64, String>),
     Args(String),
     MakeDefault(String),
+    /// Copy settings into an install (target key) from another (source key).
+    CopyFrom(String, String),
+    CopySongs(bool),
+    CopySettings(String),
+    SettingsCopied(Result<String, String>),
+    UndoSettingsCopy(String),
     StartRename(String),
     RenameInput(String),
     SaveRename,
@@ -288,6 +312,8 @@ impl App {
             updates: HashMap::new(),
             self_update: SelfUpdate::Checking { manual: false },
             renaming: None,
+            copy_from: HashMap::new(),
+            copy_songs: false,
         };
         self_update::cleanup_old();
         app.theme = theme_by_name(app.store.theme.as_deref(), &app.truss_themes);
@@ -763,6 +789,47 @@ impl App {
             Message::MakeDefault(k) => {
                 self.store.default = Some(k);
                 self.save();
+            }
+            Message::CopyFrom(to, from) => {
+                self.copy_from.insert(to, from);
+            }
+            Message::CopySongs(b) => self.copy_songs = b,
+            Message::CopySettings(to) => {
+                let (Some(t), Some(f)) = (self.find(&to), self.copy_from.get(&to).and_then(|k| self.find(k))) else { return Task::none() };
+                let (Some(dest), Some(src)) = (settings_copy::data_dir(&t.dir, t.portable), settings_copy::data_dir(&f.dir, f.portable)) else {
+                    return Task::none();
+                };
+                let (songs, from_name) = (self.copy_songs, f.label());
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || settings_copy::copy(&src, &dest, songs))
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                            .map(|c| {
+                                let custom = match c.custom {
+                                    0 => String::new(),
+                                    1 => " and 1 custom file".into(),
+                                    n => format!(" and {n} custom files"),
+                                };
+                                format!("Copied {from_name}'s settings{custom} ✓ What was replaced is backed up; Undo puts it back.")
+                            })
+                    },
+                    Message::SettingsCopied,
+                );
+            }
+            Message::SettingsCopied(r) => {
+                self.status = Some(match r {
+                    Ok(m) => Status::Info(m),
+                    Err(e) => Status::Error(format!("Couldn't copy the settings: {e}")),
+                });
+            }
+            Message::UndoSettingsCopy(k) => {
+                let Some(dest) = self.find(&k).and_then(|i| settings_copy::data_dir(&i.dir, i.portable)) else { return Task::none() };
+                self.status = Some(match settings_copy::undo(&dest) {
+                    Ok(()) => Status::Info("Undone ✓ The settings are back to how they were before the copy.".into()),
+                    Err(e) => Status::Error(format!("Couldn't undo: {e}")),
+                });
             }
             Message::StartRename(k) => {
                 let current = self.find(&k).map(|i| i.label()).unwrap_or_default();
@@ -1471,11 +1538,57 @@ impl App {
         if !i.exists {
             col = col.push(text(format!("{} isn't in this folder any more.", installs::EXE)).size(13).style(style::warn_text));
         }
-        col = col.push(stats).push(options).push(check).push(keep);
+        col = col.push(stats).push(options).push(self.copy_settings_view(i)).push(check).push(keep);
         if !i.backups.is_empty() {
             col = col.push(section("Undo an update", self.backups_view(i)));
         }
         col.push(footer).into()
+    }
+
+    /// Copy settings from another install into this one.
+    fn copy_settings_view<'a>(&'a self, i: &'a Install) -> Element<'a, Message> {
+        let k = &i.key;
+        let here = settings_copy::data_dir(&i.dir, i.portable);
+        let shares = |o: &Install| here.is_some() && settings_copy::data_dir(&o.dir, o.portable).map(|d| installs::key(&d)) == here.as_ref().map(|d| installs::key(d));
+        let others: Vec<Pick> = self.installs.iter().filter(|o| o.key != *k && !shares(o)).map(|o| Pick { key: o.key.clone(), label: o.label() }).collect();
+        let picked = self.copy_from.get(k).and_then(|f| others.iter().find(|p| &p.key == f)).cloned();
+        let mut c = column![hint(
+            "Copies another install's settings, profiles (colour profile, highway, note speed, lefty flip...) and Custom folder (colours, highways, backgrounds) into this one. Keybinds are already shared by every install."
+        )]
+        .spacing(8);
+        if others.is_empty() {
+            c = c.push(hint("There's no other install with settings of its own to copy from."));
+            return c.into();
+        }
+        let busy = self.running.is_some();
+        c = c.push(
+            row![
+                text("From").size(13),
+                iced::widget::pick_list(others, picked.clone(), {
+                    let k = k.clone();
+                    move |p: Pick| Message::CopyFrom(k.clone(), p.key)
+                })
+                .placeholder("Pick an install")
+                .text_size(13)
+                .padding([5, 10]),
+                iced::widget::checkbox(self.copy_songs).label("Use its songs folders too").on_toggle(Message::CopySongs).size(16).text_size(13),
+                space().width(Length::Fill),
+                small("Copy settings", (picked.is_some() && !busy).then(|| Message::CopySettings(k.clone()))),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        if busy {
+            c = c.push(hint("Close Clone Hero first: it saves its settings when it closes."));
+        }
+        if here.as_deref().and_then(settings_copy::last_backup).is_some() {
+            c = c.push(row![
+                hint("The last copy's backup is kept."),
+                space().width(Length::Fill),
+                button(text("Undo last copy").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::UndoSettingsCopy(k.clone())),
+            ].align_y(Alignment::Center));
+        }
+        section("Copy settings", c)
     }
 
     fn update_view<'a>(&'a self, i: &'a Install, newer: &'a releases::Release) -> Element<'a, Message> {

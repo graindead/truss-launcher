@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Copy settings from one install to another: settings.ini, profiles.ini and custom content. Each install keeps its own songs folders unless you choose otherwise. What's replaced is backed up, and the last copy can be undone.
+- New icon: a truss L with a play badge, so it's told apart from Truss.
+
 ## v0.1.0
 
 The first release.
