@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn kept_files_go_back() {
-        let dir = std::env::temp_dir().join(format!("truss-launcher-kept-{}", std::process::id()));
+        let dir = crate::test_util::scratch("kept");
         std::fs::create_dir_all(&dir).unwrap();
         let (had, new) = (dir.join("README.txt"), dir.join("Clone Hero.lnk"));
         std::fs::write(&had, "mine").unwrap();
@@ -268,7 +268,7 @@ mod tests {
             let r = c.releases.iter().find(|r| r.version == "1.0.0.4080-patch").expect("4080-patch listed");
             let asset = r.asset.clone().unwrap();
             println!("{} via {:?}, checked against {:?}", r.version, asset.kind, asset.manifest);
-            let dest = std::env::temp_dir().join(format!("truss-launcher-installer-live-{}", std::process::id()));
+            let dest = crate::test_util::scratch("installer-live");
             let _ = std::fs::remove_dir_all(&dest);
             let (mut tx, _rx) = futures::channel::mpsc::channel(1 << 16);
             let t = Instant::now();

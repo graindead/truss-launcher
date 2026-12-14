@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn lists_newest_first() {
-        let d = std::env::temp_dir().join(format!("truss-launcher-shots-{}", std::process::id()));
+        let d = crate::test_util::scratch("shots");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.png"), "x").unwrap();

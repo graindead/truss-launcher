@@ -537,7 +537,7 @@ mod tests {
 
     #[test]
     fn cache_names_in_settings() {
-        let d = std::env::temp_dir().join(format!("truss-launcher-cachename-{}", std::process::id()));
+        let d = crate::test_util::scratch("cachename");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         assert_eq!(cache_name(&d), "songcache.bin");

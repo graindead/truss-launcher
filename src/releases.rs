@@ -619,7 +619,7 @@ mod tests {
                 size: a["size"].as_u64().unwrap(),
                 sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(str::to_string),
             };
-            let dir = std::env::temp_dir().join(format!("truss-launcher-live-{}", std::process::id()));
+            let dir = crate::test_util::scratch("live");
             std::fs::create_dir_all(&dir).unwrap();
             let part = dir.join("server.zip.part");
             let first = DOWNLOAD.get(&asset.url).header("Range", "bytes=0-1048575").send().await.unwrap().bytes().await.unwrap();
@@ -665,7 +665,7 @@ mod tests {
             let asset = r.asset.clone().unwrap();
             assert_eq!(asset.kind, kind);
             assert!(asset.sha256.is_some());
-            let dest = std::env::temp_dir().join(format!("truss-launcher-7z-{}", std::process::id()));
+            let dest = crate::test_util::scratch("7z");
             let _ = std::fs::remove_dir_all(&dest);
             let (mut tx, _rx) = futures::channel::mpsc::channel(4096);
             let t = std::time::Instant::now();
@@ -714,7 +714,7 @@ mod tests {
 
     #[test]
     fn unpacks_without_the_top_folder() {
-        let dir = std::env::temp_dir().join(format!("truss-launcher-unzip-{}", std::process::id()));
+        let dir = crate::test_util::scratch("unzip");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let zp = dir.join("t.zip");

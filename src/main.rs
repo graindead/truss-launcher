@@ -19,6 +19,8 @@ mod style;
 mod taskbar_icon;
 mod themes;
 mod title_bar;
+#[cfg(test)]
+mod test_util;
 mod truss_themes;
 mod update;
 mod window_frame;

@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn portable_by_either_folder() {
-        let base = std::env::temp_dir().join(format!("truss-launcher-portable-{}", std::process::id()));
+        let base = crate::test_util::scratch("portable");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         assert!(!is_portable(&base));

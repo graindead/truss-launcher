@@ -244,7 +244,7 @@ mod tests {
 
     #[test]
     fn on_off_and_out() {
-        let d = std::env::temp_dir().join(format!("truss-launcher-fst-{}", std::process::id()));
+        let d = crate::test_util::scratch("fst");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let fst: Vec<u8> = b"MZ..".iter().copied().chain("FST.log".bytes().flat_map(|b| [b, 0])).collect();

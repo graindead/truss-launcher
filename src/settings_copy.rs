@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn songs_folders_round_trip() {
         let ini = "[game]\r\nnote_speed = 9\r\n\r\n[directories]\r\npath1 = D:\\B\r\npath0 = C:\\A\r\npath2 = \r\n\r\n[video]\r\nfps = 240\r\n";
-        let dir = std::env::temp_dir().join(format!("truss-launcher-songs-{}", std::process::id()));
+        let dir = crate::test_util::scratch("songs");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(set_songs_folders(&dir, &["X".into()]).is_err(), "no settings.ini: left alone");
@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn songs_folders_on_and_off() {
-        let dir = std::env::temp_dir().join(format!("truss-launcher-songs-off-{}", std::process::id()));
+        let dir = crate::test_util::scratch("songs-off");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.ini"), "[directories]\r\npath0 = C:\\A\r\npath1 = D:\\B\r\npath2 = E:\\C\r\n").unwrap();
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn copies_and_undoes() {
-        let base = std::env::temp_dir().join(format!("truss-launcher-settings-{}", std::process::id()));
+        let base = crate::test_util::scratch("settings");
         let _ = std::fs::remove_dir_all(&base);
         let (from, to) = (base.join("from"), base.join("to"));
         std::fs::create_dir_all(from.join("Custom/Colors")).unwrap();

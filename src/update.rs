@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn setup(name: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!("truss-launcher-update-{name}-{}", std::process::id()));
+        let base = crate::test_util::scratch(&format!("update-{name}"));
         let _ = std::fs::remove_dir_all(&base);
         let game = base.join("game");
         std::fs::create_dir_all(game.join("Clone Hero_Data")).unwrap();

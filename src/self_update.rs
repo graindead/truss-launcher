@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn swaps_and_keeps_old() {
-        let dir = std::env::temp_dir().join(format!("truss-launcher-swap-{}", std::process::id()));
+        let dir = crate::test_util::scratch("swap");
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("truss-launcher.exe");
         let new = new_path(&exe);

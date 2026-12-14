@@ -213,7 +213,7 @@ mod tests {
     #[ignore]
     fn live_official() {
         let version = std::env::var("OFFICIAL_VERSION").unwrap_or_else(|_| "1.0.0.4080-patch".into());
-        let dest = std::env::temp_dir().join(format!("truss-launcher-official-live-{}", std::process::id()));
+        let dest = crate::test_util::scratch("official-live");
         let _ = std::fs::remove_dir_all(&dest);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (mut tx, _rx) = futures::channel::mpsc::channel(1 << 16);
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn checks_and_decompresses() {
         use base64::Engine;
-        let dir = std::env::temp_dir().join(format!("truss-launcher-official-{}", std::process::id()));
+        let dir = crate::test_util::scratch("official");
         std::fs::create_dir_all(&dir).unwrap();
         let data = b"Clone Hero game data ".repeat(1000);
         let sum = base64::engine::general_purpose::URL_SAFE.encode(blake3::hash(&data).as_bytes());

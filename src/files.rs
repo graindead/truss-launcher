@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn hashes_like_the_manifests() {
         // BLAKE3 of "abc", base64url with padding.
-        let dir = std::env::temp_dir().join(format!("truss-launcher-test-{}", std::process::id()));
+        let dir = crate::test_util::scratch("test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("abc.txt");
         std::fs::write(&p, b"abc").unwrap();
