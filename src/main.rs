@@ -37,21 +37,50 @@ const RENAME_ID: &str = "rename-install";
 
 const BOLD: Font = Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT };
 
+const MIN_SIZE: iced::Size = iced::Size::new(760.0, 480.0);
+
 pub fn main() -> iced::Result {
-    let theme = theme_by_name(Store::load().theme.as_deref(), &truss_themes::load());
+    let store = Store::load();
+    let theme = theme_by_name(store.theme.as_deref(), &truss_themes::load());
+    // Reopen where it was: the same size, and the same place if that's still on a screen.
+    let place = store.window;
+    let size = place.map_or(iced::Size::new(1000.0, 680.0), |p| iced::Size::new(p.width.max(MIN_SIZE.width), p.height.max(MIN_SIZE.height)));
+    let position = match place {
+        Some(p) if p.positioned && on_screen(p) => iced::window::Position::Specific(iced::Point::new(p.x, p.y)),
+        _ => iced::window::Position::Centered,
+    };
     iced::application(App::boot, App::update, App::view)
         .title("Truss Launcher")
         .theme(App::theme)
         .subscription(App::subscription)
+        .exit_on_close_request(false)
         .window(iced::window::Settings {
-            size: iced::Size::new(1000.0, 680.0),
-            min_size: Some(iced::Size::new(760.0, 480.0)),
+            size,
+            position,
+            maximized: place.is_some_and(|p| p.maximized),
+            min_size: Some(MIN_SIZE),
+            exit_on_close_request: false,
             // Truss Launcher draws its own title bar (title_bar.rs), like Truss.
             decorations: false,
             icon: app_icon(&theme).or_else(|| iced::window::icon::from_file_data(icon_paint::BASE_PNG, None).ok()),
             ..Default::default()
         })
         .run()
+}
+
+/// Whether a saved window place is still (mostly) on the screens there are now: its title bar's
+/// top-left 120 × 40 has to be inside them, so it can be grabbed and moved.
+#[cfg(windows)]
+fn on_screen(p: installs::WindowPlace) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+    let (x, y, w, h) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+    let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+    w > 0.0 && p.x >= x - 8.0 && p.y >= y - 8.0 && p.x + 120.0 <= x + w && p.y + 40.0 <= y + h
+}
+
+#[cfg(not(windows))]
+fn on_screen(_p: installs::WindowPlace) -> bool {
+    true
 }
 
 /// Every theme: Truss's and iced's, then the ones made in Truss.
@@ -216,6 +245,11 @@ struct App {
     /// Gallery search: text in the song name.
     gallery_search: String,
     gallery_job: Option<iced::task::Handle>,
+    /// The window's size and place when not maximized, saved when it closes.
+    place: installs::WindowPlace,
+    /// A size or place just seen, kept once it's clear the window isn't maximized.
+    pending_size: Option<iced::Size>,
+    pending_pos: Option<iced::Point>,
     /// Clone Hero's news (`None` until the News tab is first opened, then while loading).
     news: Option<Result<Vec<news::Post>, String>>,
     news_loading: bool,
@@ -283,7 +317,10 @@ enum Message {
     /// The Download tab: PTB versions (true) or stable ones.
     ShowPtb(bool),
     TitleBar(title_bar::Msg),
-    WindowResized,
+    WindowResized(iced::Size),
+    WindowMoved(iced::Point),
+    /// The window's close button, Alt+F4 or the taskbar: saves where the window is, then closes.
+    CloseRequested(iced::window::Id),
     ThemePicked(String),
     LoadCatalog,
     CatalogLoaded(Result<releases::Catalog, String>),
@@ -411,6 +448,9 @@ impl App {
             copy_songs: false,
             copied_at: HashMap::new(),
             cache_jobs: HashMap::new(),
+            place: installs::WindowPlace { width: 1000.0, height: 680.0, ..Default::default() },
+            pending_size: None,
+            pending_pos: None,
             gallery: None,
             gallery_info: HashMap::new(),
             gallery_shown: GALLERY_PAGE,
@@ -444,7 +484,18 @@ impl App {
         let mod_list = Task::perform(mods::catalog(), Message::ModsLoaded);
         let pins = pin_icon_task(&app.theme);
         let frame = frame_task(&app.theme);
-        (app, Task::batch([check, catalog, me, mod_list, pins, frame]))
+        // Back to where it was: the window's last size and place, and the tab it was on.
+        if let Some(p) = app.store.window {
+            app.place = p;
+        }
+        let tab = match app.store.page.as_deref() {
+            Some("download") => Task::done(Message::ShowVersions),
+            Some("news") => Task::done(Message::ShowNews),
+            Some("gallery") => Task::done(Message::ShowGallery),
+            Some("settings") => Task::done(Message::ShowSettings),
+            _ => Task::none(),
+        };
+        (app, Task::batch([check, catalog, me, mod_list, pins, frame, tab]))
     }
 
     fn theme(&self) -> Theme {
@@ -452,8 +503,10 @@ impl App {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        let resized = iced::event::listen_with(|e, status, _| match e {
-            iced::Event::Window(iced::window::Event::Resized(_)) => Some(Message::WindowResized),
+        let resized = iced::event::listen_with(|e, status, id| match e {
+            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+            iced::Event::Window(iced::window::Event::Moved(p)) => Some(Message::WindowMoved(p)),
+            iced::Event::Window(iced::window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Named(k), .. }) if status == iced::event::Status::Ignored => match k {
                 iced::keyboard::key::Named::ArrowLeft => Some(Message::ShotStep(-1)),
                 iced::keyboard::key::Named::ArrowRight => Some(Message::ShotStep(1)),
@@ -727,8 +780,46 @@ impl App {
             Message::Nothing => {}
             Message::ShowInstalls => self.page = Page::Install,
             Message::ShowVersions => self.page = Page::Versions,
+            Message::TitleBar(title_bar::Msg::Close) => {
+                self.remember_window();
+                return self.title_bar.update(title_bar::Msg::Close);
+            }
+            Message::TitleBar(title_bar::Msg::Maximized(m)) => {
+                // A size or place seen while not maximized is the one to reopen at.
+                if !m {
+                    if let Some(s) = self.pending_size.take() {
+                        self.place.width = s.width;
+                        self.place.height = s.height;
+                    }
+                    if let Some(p) = self.pending_pos.take() {
+                        self.place.x = p.x;
+                        self.place.y = p.y;
+                        self.place.positioned = true;
+                    }
+                } else {
+                    self.pending_size = None;
+                    self.pending_pos = None;
+                }
+                self.place.maximized = m;
+                return self.title_bar.update(title_bar::Msg::Maximized(m));
+            }
             Message::TitleBar(m) => return self.title_bar.update(m),
-            Message::WindowResized => return title_bar::TitleBar::check_maximized().map(Message::TitleBar),
+            Message::WindowResized(size) => {
+                self.pending_size = Some(size);
+                return title_bar::TitleBar::check_maximized().map(Message::TitleBar);
+            }
+            Message::WindowMoved(p) => {
+                // A minimized window is moved to about (-32000, -32000): not a place to reopen at.
+                if p.x < -10_000.0 || p.y < -10_000.0 {
+                    return Task::none();
+                }
+                self.pending_pos = Some(p);
+                return title_bar::TitleBar::check_maximized().map(Message::TitleBar);
+            }
+            Message::CloseRequested(id) => {
+                self.remember_window();
+                return iced::window::close(id);
+            }
             Message::ShowSettings => self.page = Page::Settings,
             Message::ShowGallery => {
                 self.page = Page::Gallery;
@@ -1367,7 +1458,7 @@ impl App {
                     Some(i) => self.detail(i),
                     None => column![
                         text("No Clone Hero installs found").size(16).font(BOLD),
-                        hint("Add one with Add…, download one from the Download tab, or install the game with the official launcher."),
+                        hint("Add one with Add…, or download one from the Download tab."),
                     ]
                     .spacing(6)
                     .into(),
@@ -1467,11 +1558,7 @@ impl App {
             space().width(0).into()
         };
         let card = column![
-            column![
-                text("Accounts").size(20).font(BOLD),
-                hint("Clone Hero starts signed in as the active account. Click another to switch."),
-            ]
-            .spacing(4),
+            text("Accounts").size(20).font(BOLD),
             list,
             row![
                 button(text("Add account").size(13)).padding([6, 14]).style(button::primary).on_press_maybe((!busy).then_some(Message::SignIn)),
@@ -1571,7 +1658,7 @@ impl App {
         if let Some(b) = below {
             c = c.push(b);
         }
-        c.push(hint("It checks for a newer version each time it starts, and asks before updating.")).into()
+        c.into()
     }
 
     fn settings_view(&self) -> Element<'_, Message> {
@@ -1582,12 +1669,7 @@ impl App {
         let ours: Vec<Theme> = themes::all().into_iter().take(themes::all().len() - Theme::ALL.len()).collect();
         let mut theme_col = column![
             row![
-                column![
-                    text(format!("Theme: {current}")).size(14).font(BOLD),
-                    hint("The same themes as Truss. The window, taskbar pins and shortcuts to Truss Launcher take the theme's colours."),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
+                text(format!("Theme: {current}")).size(14).font(BOLD).width(Length::Fill),
             ]
             .push(match self.icon_preview.clone() {
                 Some(h) => Element::from(iced::widget::image(h).width(56).height(56)),
@@ -1603,7 +1685,6 @@ impl App {
         .spacing(10);
         if !self.truss_themes.is_empty() {
             theme_col = theme_col.push(text("Made in Truss").size(12).style(style::muted_text)).push(swatches(self.truss_themes.clone()));
-            theme_col = theme_col.push(hint("Themes made in Truss's Tools > Themes use their six main colours here; their icon on the taskbar stays the main one."));
         }
 
         let about = self.self_update_settings();
@@ -1629,11 +1710,6 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            hint(if on {
-                "Playing a 4080 install converts its song cache from your default install's first, if that has changed, so it doesn't rescan your songs."
-            } else {
-                "4080 install pages have a Convert song cache button for when you want it."
-            }),
         ]
         .spacing(6)
         .into()
@@ -1654,7 +1730,6 @@ impl App {
     fn versions_view(&self) -> Element<'_, Message> {
         let mut col = column![
             row![text("Download a version").size(22).font(BOLD), space().width(Length::Fill), small("Reload", Some(Message::LoadCatalog))].align_y(Alignment::Center),
-            hint("From Clone Hero's own GitHub releases, checked against GitHub's checksum. Each version installs into a new folder you pick; nothing you already have is changed."),
         ]
         .spacing(14)
         .padding([4, 8]);
@@ -1669,11 +1744,6 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                hint(if normal {
-                    "Normal: shares its settings and scores with your other normal installs."
-                } else {
-                    "Portable: keeps its settings, scores and songs folder inside its own folder, shared with nothing. Deleting the folder deletes them too."
-                }),
             ]
             .spacing(6),
         );
@@ -1688,11 +1758,6 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-                hint(if ptb {
-                    "PTB: Public Test Builds, newer versions being tested before they're stable. Expect bugs."
-                } else {
-                    "Stable: the main releases."
-                }),
             ]
             .spacing(6),
         );
@@ -1909,7 +1974,6 @@ impl App {
                 .align_y(Alignment::Center),
                 row![
                     text_input("Search songs", &search).on_input(Message::GallerySearch).padding([6, 10]).size(13).width(280),
-                    hint("Right-click a screenshot to copy it."),
                 ]
                 .spacing(14)
                 .align_y(Alignment::Center),
@@ -1917,7 +1981,7 @@ impl App {
             .spacing(10)
         };
         if list.is_empty() {
-            return pane(column![head(), hint("No screenshots yet. Clone Hero saves one when you press its screenshot key (F12 by default) on a results screen.")].spacing(14).into());
+            return pane(column![head(), hint("No screenshots yet.")].spacing(14).into());
         }
         // As many columns as fit, each stretched so the row fills the width evenly.
         iced::widget::responsive(move |size| {
@@ -2205,7 +2269,6 @@ impl App {
                     .on_input(Message::Args)
                     .size(13)
                     .padding([6, 8]),
-                hint("Passed to Clone Hero when it starts. Put quotes around anything with spaces."),
             ]
             .spacing(6),
         );
@@ -2218,7 +2281,6 @@ impl App {
         let keep = section(
             "Keep this version",
             column![
-                hint("Copies this version's game files (not songs, settings or mods) into a folder of its own, so updating this install won't replace it. The copy is added to the list."),
                 row![small("Copy to…", can_use_files.then(|| Message::CopyTo(k.clone())))],
                 self.copy_view(job),
             ]
@@ -2255,13 +2317,12 @@ impl App {
                 "Normal install",
                 column![
                     row![
-                        hint("Shares its settings and scores with your other normal installs."),
+                        hint("Settings and scores shared with other normal installs."),
                         space().width(Length::Fill),
                         small("Make portable", Some(Message::MakePortable(k.clone()))),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
-                    hint("Portable keeps them in this folder instead, shared with nothing. It starts with fresh settings and no scores here; the shared ones stay where they are for your other installs."),
                 ]
                 .spacing(6),
             ));
@@ -2282,6 +2343,22 @@ impl App {
             col = col.push(section("Undo an update", self.backups_view(i)));
         }
         col.push(footer).into()
+    }
+
+    /// Saves the window's size and place, and the tab it's on, for next time.
+    fn remember_window(&mut self) {
+        self.store.window = Some(self.place);
+        self.store.page = Some(
+            match self.page {
+                Page::Install => "installs",
+                Page::Versions => "download",
+                Page::News => "news",
+                Page::Gallery => "gallery",
+                Page::Settings => "settings",
+            }
+            .to_string(),
+        );
+        self.save();
     }
 
     /// The install the header's Play button starts.
@@ -2438,7 +2515,7 @@ impl App {
         }
         buttons = buttons.push(mini("GitHub".into(), Some(Message::ModPage)));
         let mut c = column![row![
-            column![row![text(mods::NAME).size(14).font(BOLD), text(status).size(12).style(style::muted_text)].spacing(8).align_y(Alignment::Center), hint(mods::ABOUT)]
+            column![row![text(mods::NAME).size(14).font(BOLD), text(status).size(12).style(style::muted_text)].spacing(8).align_y(Alignment::Center)]
                 .spacing(2)
                 .width(Length::Fill),
             buttons,
@@ -2493,9 +2570,9 @@ impl App {
         let note = if busy {
             "Close Clone Hero first: it saves its settings when it closes."
         } else if i.portable {
-            "Untick a folder to leave it out without losing it. Remove only takes it off the list; the songs stay where they are. Scan songs in Clone Hero after a change."
+            ""
         } else {
-            "Shared with your other normal installs. Untick a folder to leave it out without losing it; Remove only takes it off the list. Scan songs in Clone Hero after a change."
+            "Shared with other normal installs."
         };
         c = c.push(row![column![hint(note)].width(Length::Fill), small("Add folder…", (!busy).then(|| Message::AddSongsFolder(k.clone())))].spacing(8).align_y(Alignment::Center));
         section("Songs folders", c)
@@ -2508,10 +2585,7 @@ impl App {
         let shares = |o: &Install| here.is_some() && settings_copy::data_dir(&o.dir, o.portable).map(|d| installs::key(&d)) == here.as_ref().map(|d| installs::key(d));
         let others: Vec<Pick> = self.installs.iter().filter(|o| o.key != *k && !shares(o)).map(|o| Pick { key: o.key.clone(), label: o.label() }).collect();
         let picked = self.copy_from.get(k).and_then(|f| others.iter().find(|p| &p.key == f)).cloned();
-        let mut c = column![hint(
-            "Copies another install's settings, profiles (colour profile, highway, note speed, lefty flip...) and Custom folder (colours, highways, backgrounds) into this one. Keybinds are already shared by every install."
-        )]
-        .spacing(8);
+        let mut c = column![].spacing(8);
         if others.is_empty() {
             c = c.push(hint("There's no other install with settings of its own to copy from."));
             return c.into();
@@ -2543,7 +2617,6 @@ impl App {
         }
         if here.as_deref().and_then(settings_copy::last_backup).is_some() {
             c = c.push(row![
-                hint("The last copy's backup is kept."),
                 space().width(Length::Fill),
                 button(text("Undo last copy").size(12)).padding([4, 8]).style(style::subtle).on_press(Message::UndoSettingsCopy(k.clone())),
             ].align_y(Alignment::Center));
@@ -2566,11 +2639,11 @@ impl App {
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
-                    hint(format!("Downloads {to} ({} MB) and shows exactly what would change first; nothing in this folder changes until you confirm.", newer.asset.as_ref().map_or(0, |a| a.size >> 20))),
+                    hint(format!("{} MB", newer.asset.as_ref().map_or(0, |a| a.size >> 20))),
                 ]
                 .spacing(8);
                 if i.official {
-                    c = c.push(hint("The official launcher also manages this folder. After updating here it may still show the old version, or offer to repair the folder back to it."));
+                    c = c.push(hint("The official launcher also manages this folder and may still show the old version."));
                 }
                 c.into()
             }
@@ -2613,12 +2686,7 @@ impl App {
         ]
         .spacing(4);
         if plan.songs > 0 {
-            c = c.push(hint(format!(
-                "{} of them are the game's built-in songs (Clone Hero_Data/StreamingAssets/songs). Your own songs, settings and PlayerData aren't part of the update and won't be touched.",
-                plan.songs
-            )));
-        } else {
-            c = c.push(hint("Your songs, settings and PlayerData aren't part of the update and won't be touched."));
+            c = c.push(hint(format!("{} of them are the game's built-in songs.", plan.songs)));
         }
         let names: Vec<String> = plan.replace.iter().map(|p| format!("replace  {p}")).chain(plan.add.iter().map(|p| format!("add      {p}"))).collect();
         for n in names.iter().take(10) {
@@ -2627,7 +2695,7 @@ impl App {
         if names.len() > 10 {
             c = c.push(hint(format!("and {} more", names.len() - 10)));
         }
-        c = c.push(hint(format!("The {} replaced files are kept in a backup inside this folder, so you can go back to {from}.", plan.replace.len())));
+        c = c.push(hint(format!("Replaced files are backed up, so you can go back to {from}.")));
         c.push(
             row![
                 button(text("Update now").size(13).font(BOLD)).padding([6, 14]).style(button::primary).on_press(Message::ConfirmUpdate(k.to_string())),
@@ -2655,7 +2723,7 @@ impl App {
                 .spacing(6),
             );
         }
-        c.push(hint("Going back puts the replaced files back and removes the ones the update added.")).into()
+        c.into()
     }
 
     fn check_view<'a>(&self, i: &Install, job: Option<&Job>) -> Element<'a, Message> {
@@ -2682,7 +2750,7 @@ impl App {
             }
             Some(Job::Failed { copy: false, message }) => text(message.clone()).size(13).style(style::bad_text).into(),
             _ if i.manifest.is_none() => hint("The official launcher hasn't saved a file list for this version, so its files can't be checked or copied."),
-            _ => hint("Compares each game file with the official launcher's list for this version. Only reads; changes nothing."),
+            _ => column![].into(),
         }
     }
 

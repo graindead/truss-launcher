@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub const NAME: &str = "FST";
-pub const ABOUT: &str = "Faster song scans, F9 to rescan, long-path songs and more.";
 pub const PAGE: &str = "https://github.com/graindead/faster-scanning-thing";
 const API: &str = "https://api.github.com/repos/graindead/faster-scanning-thing/releases";
 pub const DLL: &str = "winhttp.dll";

@@ -141,6 +141,23 @@ pub struct Store {
     pub theme: Option<String>,
     /// Before Clone Hero 1.0.0.4080 starts, its song cache is made from the default install's.
     pub auto_song_cache: bool,
+    /// Where the window was when Truss Launcher last closed.
+    pub window: Option<WindowPlace>,
+    /// The tab it was on ("installs", "download", "news", "gallery", "settings").
+    pub page: Option<String>,
+}
+
+/// The window's size and place when not maximized (logical pixels), and whether it was maximized.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    /// `x` and `y` are known (it had been moved or placed), not just the size.
+    #[serde(default)]
+    pub positioned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
