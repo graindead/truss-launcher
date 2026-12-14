@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0
 
 - Convert song cache: a 4080 install can use your default 1.1 install's song cache, so Clone Hero 1.0.0.4080 doesn't rescan your songs. A button on 4080 install pages, with a progress bar, or automatic before Play (Settings > Clone Hero 1.0.0.4080, which hides the button). The old cache is kept as a .bak.
 - Installs other than the default get a song cache file of their own (songcache1.bin, songcache2.bin...) when they'd share the default's, so they don't overwrite it. New portable installs get one before their first start.
