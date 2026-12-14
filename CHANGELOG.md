@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 - News tab: Clone Hero's news, from the same feed as the official launcher. Posts with their headings, lists and links; Open on clonehero.net for pictures and videos. Loaded when the tab first opens, and on Reload.
 - Credits in Settings: Clone Hero, FST, Truss and the libraries Truss Launcher is built with, each linked.
