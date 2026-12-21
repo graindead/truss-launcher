@@ -5,6 +5,7 @@ mod account;
 mod clipboard;
 mod files;
 mod gallery;
+mod game_window;
 mod official;
 mod icon_paint;
 mod installer;
@@ -33,6 +34,7 @@ use installs::{Install, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const RENAME_ID: &str = "rename-install";
@@ -169,6 +171,8 @@ enum Status {
 const STATUS_HOLD: Duration = Duration::from_secs(4);
 const ERROR_HOLD: Duration = Duration::from_secs(10);
 const STATUS_FADE: Duration = Duration::from_millis(1500);
+/// How long the game gets to close before the button can be pressed again.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// Screenshots the Gallery grid shows at a time.
 const GALLERY_PAGE: usize = 48;
 /// How long the Copy settings button says Copied.
@@ -200,6 +204,10 @@ struct App {
     selected: Option<String>,
     /// The install whose game is running (one at a time).
     running: Option<String>,
+    /// The running game's process id (0 when there's none).
+    game_pid: Arc<AtomicU32>,
+    /// The running game has been asked to close.
+    closing: bool,
     jobs: HashMap<String, Job>,
     status: Option<Status>,
     /// When the status line last changed, for fading it out.
@@ -346,6 +354,10 @@ enum Message {
     Select(String),
     Play(String),
     Exited(String, Result<u64, String>),
+    /// Asks the running game to close, as its X button would.
+    CloseGame,
+    /// Some time after asking game `pid` to close.
+    CloseWaited(u32),
     Args(String),
     MakeDefault(String),
     /// Copy settings into an install (target key) from another (source key).
@@ -427,6 +439,8 @@ impl App {
             installs: Vec::new(),
             selected: None,
             running: None,
+            game_pid: Arc::default(),
+            closing: false,
             jobs: HashMap::new(),
             status: None,
             status_since: None,
@@ -1152,8 +1166,27 @@ impl App {
                 self.store.auto_song_cache = on;
                 self.save();
             }
+            Message::CloseGame => {
+                let pid = self.game_pid.load(Ordering::SeqCst);
+                if self.closing || self.running.is_none() {
+                    return Task::none();
+                }
+                if pid == 0 || !game_window::ask_to_close(pid) {
+                    self.status = Some(Status::Info("Clone Hero is still starting. Try again in a moment.".into()));
+                    return Task::none();
+                }
+                self.closing = true;
+                return Task::perform(async { tokio::time::sleep(CLOSE_WAIT).await }, move |()| Message::CloseWaited(pid));
+            }
+            Message::CloseWaited(pid) => {
+                if self.closing && self.game_pid.load(Ordering::SeqCst) == pid {
+                    self.closing = false;
+                    self.status = Some(Status::Error("Clone Hero hasn't closed yet. Try again, or close it from its own window.".into()));
+                }
+            }
             Message::Exited(k, r) => {
                 self.running = None;
+                self.closing = false;
                 match r {
                     Ok(secs) => {
                         let p = self.store.prefs(&k);
@@ -1427,12 +1460,13 @@ impl App {
         // Right of the tabs: who's signed in, and Play for the default install.
         let mut actions = row![].spacing(10).align_y(Alignment::Center);
         if let Some(d) = self.store.default.as_deref().and_then(|k| self.find(k)).filter(|i| i.exists) {
-            let label = format!("Play {}", d.name.as_deref().or(d.version.as_deref()).unwrap_or("default"));
+            let (verb, press) = self.play_button(d);
+            let label = format!("{verb} {}", d.name.as_deref().or(d.version.as_deref()).unwrap_or("default"));
             actions = actions.push(
                 button(text(label).size(12).font(BOLD))
                     .padding([5, 14])
                     .style(button::primary)
-                    .on_press_maybe(self.running.is_none().then(|| Message::Play(d.key.clone()))),
+                    .on_press_maybe(press),
             );
         }
 
@@ -2210,17 +2244,11 @@ impl App {
         facts.extend(i.channel.iter().chain(&i.tag).cloned());
         facts.push(if i.portable { "portable" } else { "normal install" }.into());
         facts.push(if i.official { "from the official launcher" } else { "added by you" }.into());
-        let play_label = if self.cache_jobs.contains_key(k) {
-            "Preparing…"
-        } else if self.running.as_deref() == Some(k.as_str()) {
-            "Running…"
-        } else {
-            "Play"
-        };
+        let (play_label, press) = self.play_button(i);
         let play = button(text(play_label).size(15).font(BOLD))
             .padding([10, 30])
             .style(button::primary)
-            .on_press_maybe((self.running.is_none() && i.exists && !busy).then(|| Message::Play(k.clone())));
+            .on_press_maybe(press.filter(|_| i.exists && !busy));
         let quiet = |label: &'static str, m: Message| button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press(m);
         let title: Element<'a, Message> = match &self.renaming {
             Some((rk, name)) if rk == k => row![
@@ -2415,6 +2443,19 @@ impl App {
         }
     }
 
+    /// What an install's play button says and does: Play, or Close while its game runs.
+    fn play_button(&self, i: &Install) -> (&'static str, Option<Message>) {
+        if self.cache_jobs.contains_key(&i.key) {
+            ("Preparing", None)
+        } else if self.running.as_deref() != Some(i.key.as_str()) {
+            ("Play", self.running.is_none().then(|| Message::Play(i.key.clone())))
+        } else if self.closing {
+            ("Closing", None)
+        } else {
+            ("Close", Some(Message::CloseGame))
+        }
+    }
+
     /// Starts an install (by key).
     fn launch(&mut self, k: String) -> Task<Message> {
         let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
@@ -2427,7 +2468,7 @@ impl App {
         args.extend(installs::split_args(self.store.installs.get(&k).map_or("", |p| p.args.as_str())));
         self.running = Some(k.clone());
         self.status = None;
-        let game = Task::perform(play(exe, dir, args), move |r| Message::Exited(k, r));
+        let game = Task::perform(play(exe, dir, args, self.game_pid.clone()), move |r| Message::Exited(k, r));
         if self.accounts.active().is_none() {
             return game;
         }
@@ -2766,14 +2807,17 @@ impl App {
     }
 }
 
-async fn play(exe: PathBuf, dir: PathBuf, args: Vec<String>) -> Result<u64, String> {
+async fn play(exe: PathBuf, dir: PathBuf, args: Vec<String>, pid: Arc<AtomicU32>) -> Result<u64, String> {
     let start = std::time::Instant::now();
     let mut child = tokio::process::Command::new(&exe)
         .current_dir(&dir)
         .args(&args)
         .spawn()
         .map_err(|e| format!("Couldn't start Clone Hero: {e}"))?;
-    child.wait().await.map_err(|e| format!("Lost track of Clone Hero: {e}"))?;
+    pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
+    let ended = child.wait().await;
+    pid.store(0, Ordering::SeqCst);
+    ended.map_err(|e| format!("Lost track of Clone Hero: {e}"))?;
     Ok(start.elapsed().as_secs())
 }
 
