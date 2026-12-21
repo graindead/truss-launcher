@@ -41,7 +41,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # Keeps the Clone Hero session encrypted for this Windows user only.
 windows-dpapi = "0.2"
 # Pointing taskbar pins and shortcuts at the theme's icon (taskbar_icon.rs).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

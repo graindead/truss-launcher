@@ -206,8 +206,11 @@ struct App {
     running: Option<String>,
     /// The running game's process id (0 when there's none).
     game_pid: Arc<AtomicU32>,
-    /// The running game has been asked to close.
-    closing: bool,
+    /// Every Clone Hero running, whoever started it, and the installs (by key) they belong to.
+    games: Vec<game_window::Game>,
+    open: HashMap<String, u32>,
+    /// The game (process id) that's been asked to close.
+    closing: Option<u32>,
     jobs: HashMap<String, Job>,
     status: Option<Status>,
     /// When the status line last changed, for fading it out.
@@ -354,8 +357,10 @@ enum Message {
     Select(String),
     Play(String),
     Exited(String, Result<u64, String>),
-    /// Asks the running game to close, as its X button would.
-    CloseGame,
+    /// The running games changed.
+    GamesOpen(Vec<game_window::Game>),
+    /// Asks an install's running game to close, as its X button would.
+    CloseGame(String),
     /// Some time after asking game `pid` to close.
     CloseWaited(u32),
     Args(String),
@@ -440,7 +445,9 @@ impl App {
             selected: None,
             running: None,
             game_pid: Arc::default(),
-            closing: false,
+            games: Vec::new(),
+            open: HashMap::new(),
+            closing: None,
             jobs: HashMap::new(),
             status: None,
             status_since: None,
@@ -538,7 +545,8 @@ impl App {
         } else {
             iced::Subscription::none()
         };
-        iced::Subscription::batch([resized, fade])
+        let games = iced::Subscription::run(game_window::watch).map(Message::GamesOpen);
+        iced::Subscription::batch([resized, fade, games])
     }
 
     /// The page tabs in the title bar.
@@ -559,10 +567,67 @@ impl App {
 
     fn reload(&mut self) {
         self.installs = installs::discover(&self.store);
+        self.match_games();
         let listed = |k: &String| self.installs.iter().any(|i| &i.key == k);
         if !self.selected.as_ref().is_some_and(listed) {
             self.selected = self.store.default.clone().filter(listed).or_else(|| self.installs.first().map(|i| i.key.clone()));
         }
+    }
+
+    /// Works out which installs the running games belong to.
+    fn match_games(&mut self) {
+        let real = |p: &Path| installs::key(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        self.open = self
+            .games
+            .iter()
+            .filter_map(|g| {
+                let exe = real(&g.exe);
+                self.installs.iter().find(|i| real(&i.exe) == exe).map(|i| (i.key.clone(), g.pid))
+            })
+            .collect();
+    }
+
+    /// This install's game is running, or about to.
+    fn is_running(&self, k: &str) -> bool {
+        self.running.as_deref() == Some(k) || self.open.contains_key(k)
+    }
+
+    fn any_running(&self) -> bool {
+        self.running.is_some() || !self.open.is_empty()
+    }
+
+    fn add_playtime(&mut self, k: &str, secs: u64) {
+        let p = self.store.prefs(k);
+        p.playtime += secs;
+        p.last_played = Some(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string());
+    }
+
+    /// Keeps the time of games started from here: notes the one running, and if Truss Launcher is
+    /// restarted meanwhile, counts it when it ends. `before` is what was running last time.
+    fn track_playing(&mut self, before: &[game_window::Game]) {
+        if let Some(k) = self.running.clone() {
+            let pid = self.game_pid.load(Ordering::SeqCst);
+            if let Some(g) = self.games.iter().find(|g| pid != 0 && g.pid == pid) {
+                let now = installs::Playing { install: k, pid, started: g.started };
+                if self.store.playing.as_ref() != Some(&now) {
+                    self.store.playing = Some(now);
+                    self.save();
+                }
+            }
+            return;
+        }
+        let Some(p) = self.store.playing.clone() else { return };
+        let is_it = |g: &game_window::Game| g.pid == p.pid && g.started == p.started;
+        if self.games.iter().any(is_it) {
+            return;
+        }
+        // One that ended while Truss Launcher was closed isn't counted: nobody saw when.
+        if before.iter().any(is_it) {
+            let now = std::time::UNIX_EPOCH.elapsed().map_or(p.started, |d| d.as_secs());
+            self.add_playtime(&p.install, now.saturating_sub(p.started));
+        }
+        self.store.playing = None;
+        self.save();
     }
 
     fn save(&mut self) {
@@ -1040,7 +1105,7 @@ impl App {
                 }
             }
             Message::ConfirmUpdate(k) => {
-                if self.running.as_deref() == Some(k.as_str()) {
+                if self.is_running(&k) {
                     self.status = Some(Status::Error("Close Clone Hero first: its files can't be replaced while it's running.".into()));
                     return Task::none();
                 }
@@ -1067,7 +1132,7 @@ impl App {
             }
             Message::RestoreBackup(path) => {
                 let Some(b) = self.installs.iter().flat_map(|i| &i.backups).find(|b| b.path == path).cloned() else { return Task::none() };
-                if self.installs.iter().any(|i| b.path.starts_with(&i.dir) && self.running.as_deref() == Some(i.key.as_str())) {
+                if self.installs.iter().any(|i| b.path.starts_with(&i.dir) && self.is_running(&i.key)) {
                     self.status = Some(Status::Error("Close Clone Hero first: its files can't be replaced while it's running.".into()));
                     return Task::none();
                 }
@@ -1114,7 +1179,7 @@ impl App {
             }
             Message::Play(k) => {
                 // Not while its song list is being made.
-                if self.running.is_some() || self.cache_jobs.contains_key(&k) {
+                if self.running.is_some() || self.is_running(&k) || self.cache_jobs.contains_key(&k) {
                     return Task::none();
                 }
                 let note = self.give_own_cache(&k);
@@ -1166,36 +1231,45 @@ impl App {
                 self.store.auto_song_cache = on;
                 self.save();
             }
-            Message::CloseGame => {
-                let pid = self.game_pid.load(Ordering::SeqCst);
-                if self.closing || self.running.is_none() {
+            Message::GamesOpen(games) => {
+                let before = std::mem::replace(&mut self.games, games);
+                self.match_games();
+                self.track_playing(&before);
+                if self.closing.is_some_and(|pid| self.running.is_none() && !self.games.iter().any(|g| g.pid == pid)) {
+                    self.closing = None;
+                }
+            }
+            Message::CloseGame(k) => {
+                if self.closing.is_some() || !self.is_running(&k) {
                     return Task::none();
                 }
+                let pid = self.pid_of(&k);
                 if pid == 0 || !game_window::ask_to_close(pid) {
                     self.status = Some(Status::Info("Clone Hero is still starting. Try again in a moment.".into()));
                     return Task::none();
                 }
-                self.closing = true;
+                self.closing = Some(pid);
                 return Task::perform(async { tokio::time::sleep(CLOSE_WAIT).await }, move |()| Message::CloseWaited(pid));
             }
             Message::CloseWaited(pid) => {
-                if self.closing && self.game_pid.load(Ordering::SeqCst) == pid {
-                    self.closing = false;
+                if self.closing == Some(pid) {
+                    self.closing = None;
                     self.status = Some(Status::Error("Clone Hero hasn't closed yet. Try again, or close it from its own window.".into()));
                 }
             }
             Message::Exited(k, r) => {
                 self.running = None;
-                self.closing = false;
+                self.closing = None;
+                self.store.playing = None;
+                // Gone already: no need to wait for the next look.
+                if let Some(pid) = self.open.remove(&k) {
+                    self.games.retain(|g| g.pid != pid);
+                }
                 match r {
-                    Ok(secs) => {
-                        let p = self.store.prefs(&k);
-                        p.playtime += secs;
-                        p.last_played = Some(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string());
-                        self.save();
-                    }
+                    Ok(secs) => self.add_playtime(&k, secs),
                     Err(e) => self.status = Some(Status::Error(e)),
                 }
+                self.save();
             }
             Message::Args(s) => {
                 if let Some(k) = self.selected.clone() {
@@ -2205,7 +2279,7 @@ impl App {
         let mut top = row![text(i.label()).size(14).font(BOLD)]
             .spacing(6)
             .align_y(Alignment::Center);
-        if self.running.as_deref() == Some(i.key.as_str()) {
+        if self.is_running(&i.key) {
             top = top.push(text("● running").size(11).style(style::good_text));
         }
         top = top.push(space().width(Length::Fill));
@@ -2447,13 +2521,18 @@ impl App {
     fn play_button(&self, i: &Install) -> (&'static str, Option<Message>) {
         if self.cache_jobs.contains_key(&i.key) {
             ("Preparing", None)
-        } else if self.running.as_deref() != Some(i.key.as_str()) {
+        } else if !self.is_running(&i.key) {
             ("Play", self.running.is_none().then(|| Message::Play(i.key.clone())))
-        } else if self.closing {
+        } else if self.closing.is_some_and(|pid| pid == self.pid_of(&i.key)) {
             ("Closing", None)
         } else {
-            ("Close", Some(Message::CloseGame))
+            ("Close", Some(Message::CloseGame(i.key.clone())))
         }
+    }
+
+    /// The process id of an install's running game (0 when there's none yet).
+    fn pid_of(&self, k: &str) -> u32 {
+        if self.running.as_deref() == Some(k) { self.game_pid.load(Ordering::SeqCst) } else { self.open.get(k).copied().unwrap_or(0) }
     }
 
     /// Starts an install (by key).
@@ -2499,7 +2578,7 @@ impl App {
         let button = if self.copied_at.get(&format!("cache:{k}")).is_some_and(|t| t.elapsed() < COPIED_FOR) {
             small_owned("Done ✓".into(), None)
         } else {
-            small("Convert song cache", self.running.is_none().then(|| Message::ConvertSongCache(k.clone())))
+            small("Convert song cache", (!self.any_running()).then(|| Message::ConvertSongCache(k.clone())))
         };
         Some(section("Song cache", row![column![hint(state)].width(Length::Fill), button].spacing(8).align_y(Alignment::Center)))
     }
@@ -2517,7 +2596,7 @@ impl App {
             }
             Some(Ok(c)) => c,
         };
-        let running = self.running.as_deref() == Some(k.as_str());
+        let running = self.is_running(k);
         let mini = |label: String, msg: Option<Message>| -> Element<'a, Message> { button(text(label).size(12)).padding([4, 8]).style(style::subtle).on_press_maybe(msg).into() };
         let state = mods::state(&i.dir, Some(catalog));
         let target = catalog.for_game(i.version.as_deref());
@@ -2577,7 +2656,7 @@ impl App {
         let k = &i.key;
         let Some(data) = settings_copy::data_dir(&i.dir, i.portable) else { return column![].into() };
         let has_settings = data.join("settings.ini").is_file();
-        let busy = self.running.is_some();
+        let busy = self.any_running();
         let folders = settings_copy::songs_list(&data);
         let mut c = column![].spacing(6);
         if !has_settings {
@@ -2633,7 +2712,7 @@ impl App {
             c = c.push(hint("There's no other install with settings of its own to copy from."));
             return c.into();
         }
-        let busy = self.running.is_some();
+        let busy = self.any_running();
         c = c.push(
             row![
                 text("From").size(13),

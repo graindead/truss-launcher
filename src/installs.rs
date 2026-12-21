@@ -145,6 +145,18 @@ pub struct Store {
     pub window: Option<WindowPlace>,
     /// The tab it was on ("installs", "download", "news", "gallery", "settings").
     pub page: Option<String>,
+    /// The game started from here that's still running, so its time counts even if Truss Launcher
+    /// is restarted meanwhile.
+    pub playing: Option<Playing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Playing {
+    /// The install's key.
+    pub install: String,
+    pub pid: u32,
+    /// Unix seconds.
+    pub started: u64,
 }
 
 /// The window's size and place when not maximized (logical pixels), and whether it was maximized.
