@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.0
+
+- Play becomes Close while the game runs, and closes it the way its own X button does.
+- Games that are already running are noticed, even when they were started outside Truss Launcher: they show as running, can be closed from here, and their files can't be replaced meanwhile.
+- Restarting Truss Launcher during a game no longer loses that game's playtime.
+- Versions before 1.1, such as 4080, start without the sign-in, and no longer show an error about your account.
+
 ## v0.6.0
 
 - The window reopens where you left it: its size, place, maximized state and tab.
