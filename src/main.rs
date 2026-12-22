@@ -2540,7 +2540,9 @@ impl App {
         let Some(i) = self.find(&k).filter(|_| self.running.is_none()) else { return Task::none() };
         let (exe, dir) = (i.exe.clone(), i.dir.clone());
         let mut args = Vec::new();
-        if let Some(s) = self.accounts.active() {
+        let account = self.accounts.active().filter(|_| installs::has_accounts(i.version.as_deref()));
+        let signed_in = account.is_some();
+        if let Some(s) = account {
             args.push("--lbsToken".to_string());
             args.push(s.game_token().to_string());
         }
@@ -2548,7 +2550,7 @@ impl App {
         self.running = Some(k.clone());
         self.status = None;
         let game = Task::perform(play(exe, dir, args, self.game_pid.clone()), move |r| Message::Exited(k, r));
-        if self.accounts.active().is_none() {
+        if !signed_in {
             return game;
         }
         let check = Task::perform(account::game_loaded_account(std::time::SystemTime::now()), Message::GameSignedIn);

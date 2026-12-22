@@ -122,6 +122,12 @@ pub fn version_order(v: &Option<String>) -> Vec<u64> {
     v.as_deref().map(|v| v.split('.').map(|n| n.parse().unwrap_or(0)).collect()).unwrap_or_default()
 }
 
+/// Whether this version can be signed in to: accounts came with 1.1. An unknown version might.
+pub fn has_accounts(version: Option<&str>) -> bool {
+    let v = version_order(&version.map(str::to_string));
+    v.is_empty() || v >= vec![1, 1]
+}
+
 // ---- What Truss Launcher keeps ----
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -367,6 +373,14 @@ pub fn split_args(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_came_with_1_1() {
+        assert!(!has_accounts(Some("1.0.0.4080")));
+        assert!(!has_accounts(Some("0.23.2.2")));
+        assert!(has_accounts(Some("1.1.0.6169")));
+        assert!(has_accounts(None));
+    }
 
     #[test]
     fn args() {
