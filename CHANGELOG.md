@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.7.2
+
+- FST 2.1.0 and later are offered again: 2.0.0 was the newest that showed.
+- FST's version shows even when it was installed outside Truss Launcher or isn't a release's own file.
+- An FST older than the one installed is never offered.
+
 ## v0.7.1
 
 - Removing FST also clears out the `FST` folder that the next FST version keeps its files in. The play history stays.
