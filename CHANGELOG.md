@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.7.1
+
+- Removing FST also clears out the `FST` folder that the next FST version keeps its files in. The play history stays.
+
 ## v0.7.0
 
 - Play becomes Close while the game runs, and closes it the way its own X button does.

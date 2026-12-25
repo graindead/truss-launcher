@@ -21,7 +21,9 @@ pub const PAGE: &str = "https://github.com/graindead/faster-scanning-thing";
 const API: &str = "https://api.github.com/repos/graindead/faster-scanning-thing/releases";
 pub const DLL: &str = "winhttp.dll";
 const OFF: &str = "winhttp.dll.off";
-/// The files FST writes next to itself.
+/// The folder next to its dll that FST keeps its files in. Up to v2.3.0 they were next to the dll.
+const FOLDER: &str = "FST";
+/// The files FST writes there, except the play history, which stays when FST is removed.
 const OWN_FILES: [&str; 3] = ["FST.log", "FST.status", "FST.midcheck"];
 
 #[derive(Debug, Clone)]
@@ -214,7 +216,7 @@ pub fn set_on(dir: &Path, on: bool) -> Result<(), String> {
     std::fs::rename(dir.join(from), dir.join(to)).map_err(|e| format!("Couldn't rename {from} (is Clone Hero running?): {e}"))
 }
 
-/// Takes FST out: its dll (on or off) and the files it writes next to it.
+/// Takes FST out: its dll (on or off) and the files it writes, but not the play history.
 pub fn remove(dir: &Path) -> Result<(), String> {
     if !matches!(state(dir, None), State::Installed { .. }) {
         return Err("FST isn't installed here.".into());
@@ -226,8 +228,11 @@ pub fn remove(dir: &Path) -> Result<(), String> {
         }
     }
     for f in OWN_FILES {
+        let _ = std::fs::remove_file(dir.join(FOLDER).join(f));
         let _ = std::fs::remove_file(dir.join(f));
     }
+    // Only goes if it's empty.
+    let _ = std::fs::remove_dir(dir.join(FOLDER));
     Ok(())
 }
 
@@ -251,6 +256,8 @@ mod tests {
         assert_eq!(state(&d, None), State::Missing);
         place(&d, &fst).unwrap();
         std::fs::write(d.join("FST.log"), "log").unwrap();
+        std::fs::create_dir(d.join(FOLDER)).unwrap();
+        std::fs::write(d.join(FOLDER).join("FST.status"), "{}").unwrap();
         assert_eq!(state(&d, None), State::Installed { on: true, version: None });
         set_on(&d, false).unwrap();
         assert!(!d.join(DLL).exists() && d.join(OFF).is_file());
@@ -258,7 +265,16 @@ mod tests {
         set_on(&d, true).unwrap();
         remove(&d).unwrap();
         assert_eq!(state(&d, None), State::Missing);
-        assert!(!d.join("FST.log").exists());
+        assert!(!d.join("FST.log").exists() && !d.join(FOLDER).exists());
+
+        // The play history stays.
+        place(&d, &fst).unwrap();
+        std::fs::create_dir(d.join(FOLDER)).unwrap();
+        for f in ["FST.log", "FST.plays"] {
+            std::fs::write(d.join(FOLDER).join(f), "x").unwrap();
+        }
+        remove(&d).unwrap();
+        assert!(!d.join(FOLDER).join("FST.log").exists() && d.join(FOLDER).join("FST.plays").is_file());
 
         // Someone else's winhttp.dll: recognised as not FST and never touched.
         std::fs::write(d.join(DLL), b"MZ other mod").unwrap();
