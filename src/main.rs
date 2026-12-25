@@ -2626,7 +2626,8 @@ impl App {
                 (mods::State::Missing, Ok(r)) => buttons = buttons.push(small_owned(format!("Install v{}", r.version()), ok.then(|| Message::ModInstall(k.clone())))),
                 (mods::State::Installed { on, version }, _) => {
                     if let Ok(r) = &target
-                        && version.as_deref() != Some(r.version())
+                        // Not when it's the same, or newer than any release.
+                        && version.as_ref().is_none_or(|v| installs::version_order(&Some(v.clone())) < installs::version_order(&Some(r.version().to_string())))
                     {
                         let label = if version.is_some() { format!("Update to v{}", r.version()) } else { format!("Reinstall v{}", r.version()) };
                         buttons = buttons.push(mini(label, ok.then(|| Message::ModInstall(k.clone()))));

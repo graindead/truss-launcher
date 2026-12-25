@@ -3,7 +3,7 @@
 //!
 //! FST is one file, `winhttp.dll`, next to `Clone Hero.exe`: the game loads it in place of the
 //! Windows library of that name. Each release is built for one game build, and its notes say
-//! which ("For Clone Hero v1.1.0.6169"); the v1 releases before that note were for 1.1.0.6161.
+//! which ("For Clone Hero v1.1.0.6169" or "Only works with Clone Hero v1.1.0.6169"); the v1 releases before that note were for 1.1.0.6161.
 //!
 //! Every download is checked against GitHub's SHA-256 before it's written. A `winhttp.dll` that
 //! isn't FST (another mod using the same name) is never touched. Turning FST off renames it to
@@ -79,10 +79,11 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-/// "For Clone Hero v1.1.0.6169" in a release's notes.
+/// "For Clone Hero v1.1.0.6169", or "Only works with" it, in a release's notes.
 fn game_build(tag: &str, body: &str) -> Option<String> {
-    if let Some(i) = body.find("For Clone Hero v") {
-        let v: String = body[i + 16..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    for before in ["For Clone Hero v", "Only works with Clone Hero v"] {
+        let Some(i) = body.find(before) else { continue };
+        let v: String = body[i + before.len()..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
         let v = v.trim_end_matches('.');
         if v.split('.').count() == 4 {
             return Some(v.to_string());
@@ -115,18 +116,29 @@ pub async fn catalog() -> Result<Catalog, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Missing,
-    /// Installed; on (loaded by the game) or off. `version` when it's one of FST's releases.
+    /// Installed; on (loaded by the game) or off. `version` unless its file doesn't say.
     Installed { on: bool, version: Option<String> },
     /// Another mod has the name `winhttp.dll`.
     Other,
 }
 
-/// A dll's SHA-256 and whether it's FST, remembered by path, size and time so the page doesn't
+/// A dll's SHA-256, whether it's FST and the version in it, remembered by path, size and time so the page doesn't
 /// read the file every time it's drawn.
 #[derive(Clone)]
 struct Seen {
     sha256: String,
     fst: bool,
+    version: Option<String>,
+}
+
+/// The version FST has in its dll: a "2.3.0" on its own between zero bytes. Every release from
+/// v1.0.0 has exactly one; with none, or two that differ, there's no telling.
+fn version_inside(bytes: &[u8]) -> Option<String> {
+    let mut found = bytes.split(|&b| b == 0).filter(|s| {
+        (5..=11).contains(&s.len()) && s.split(|&b| b == b'.').count() == 3 && s.split(|&b| b == b'.').all(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+    });
+    let v = found.next()?;
+    found.all(|o| o == v).then(|| String::from_utf8_lossy(v).into_owned())
 }
 
 static SEEN: LazyLock<Mutex<HashMap<(PathBuf, u64, std::time::SystemTime), Seen>>> = LazyLock::new(Default::default);
@@ -144,6 +156,7 @@ fn look(p: &Path) -> Option<Seen> {
     let s = Seen {
         sha256: sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect(),
         fst: bytes.windows(marker.len()).any(|w| w == marker.as_slice()),
+        version: version_inside(&bytes),
     };
     SEEN.lock().ok()?.insert(k, s.clone());
     Some(s)
@@ -159,8 +172,9 @@ pub fn state(dir: &Path, catalog: Option<&Catalog>) -> State {
     };
     match look(&path) {
         Some(seen) if seen.fst => {
-            // FST's release file is the dll itself.
-            let version = catalog.and_then(|c| c.releases.iter().find(|r| r.asset.sha256.as_deref() == Some(seen.sha256.as_str()))).map(|r| r.version().to_string());
+            // FST's release file is the dll itself. One that isn't a release's (built from source,
+            // say) still has its version inside.
+            let version = catalog.and_then(|c| c.releases.iter().find(|r| r.asset.sha256.as_deref() == Some(seen.sha256.as_str()))).map(|r| r.version().to_string()).or(seen.version);
             State::Installed { on, version }
         }
         _ => State::Other,
@@ -244,7 +258,28 @@ mod tests {
     fn reads_the_game_build() {
         assert_eq!(game_build("v2.0.0", "## Changes\n\n**For Clone Hero v1.1.0.6169.** Every address"), Some("1.1.0.6169".into()));
         assert_eq!(game_build("v1.9.0", "## Changes\n\n**Full scans about 4 s faster.**"), Some("1.1.0.6161".into()));
+        assert_eq!(game_build("v2.3.0", "delete it. Only works with Clone Hero v1.1.0.6169 (64-bit Windows)."), Some("1.1.0.6169".into()));
         assert_eq!(game_build("v3.0.0", "no build named"), None);
+    }
+
+    #[test]
+    fn reads_the_version_inside() {
+        assert_eq!(version_inside(b"MZ\0\0.chart\0\x002.3.0\0\0"), Some("2.3.0".into()));
+        assert_eq!(version_inside(b"\x002.3.0\0x\x002.3.0\0"), Some("2.3.0".into()));
+        assert_eq!(version_inside(b"\x002.3.0\0x\x001.0.0\0"), None);
+        assert_eq!(version_inside(b"\0v2.3\x002.3.0 beta\x001.1.0.6169\0"), None);
+    }
+
+    /// FST's releases on GitHub, and what's in the install folder TL_TEST_DATA.
+    #[test]
+    #[ignore = "asks GitHub, reads a real install"]
+    fn real_releases() {
+        let c = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(catalog()).unwrap();
+        for r in &c.releases {
+            println!("{} for {}", r.tag, r.game);
+        }
+        println!("{:?}", state(Path::new(&std::env::var("TL_TEST_DATA").expect("TL_TEST_DATA")), Some(&c)));
+        println!("offered for 6169: {}", c.for_game(Some("1.1.0.6169")).unwrap().tag);
     }
 
     #[test]
